@@ -73,7 +73,8 @@ def startSources (config : Config) : IO Unit := do
     let some run := kind.run | continue
     let cdb ← Db.connect config.dbPath
     let ctx : ConnectorCtx := { source, dbPath := config.dbPath, db := cdb
-                                normalize := kind.normalize, stop }
+                                normalize := kind.normalize, stop
+                                markedRead := Connector.writeBackRead config.sources config.dbPath }
     ctx.health "starting"
     -- Supervised, so a start that fails -- the database busy, a token refresh refused -- is tried
     -- again with backoff rather than ending the source until angelia restarts.
