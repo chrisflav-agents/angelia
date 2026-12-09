@@ -176,6 +176,51 @@ def pbkdf2Sha256 (password salt : ByteArray) (iterations : Nat) (dkLen : Nat := 
     i := i + 1
   return out.extract 0 dkLen
 
+/-! ## SipHash
+
+SipHash-2-4 (Aumasson and Bernstein), a keyed pseudorandom function for short inputs, much faster
+than HMAC: what the search index hashes its words with, hundreds per notification. -/
+
+/-- A SipHash key: 16 bytes, as two little-endian words. -/
+structure SipKey where
+  k0 : UInt64
+  k1 : UInt64
+
+private def le64 (b : ByteArray) (at_ n : Nat) : UInt64 := Id.run do
+  let mut x : UInt64 := 0
+  for i in [0:n] do
+    x := x ||| (b[at_ + i]!.toUInt64 <<< (8 * i).toUInt64)
+  return x
+
+/-- A key from (the first) 16 bytes. -/
+def SipKey.ofBytes (b : ByteArray) : SipKey := { k0 := le64 b 0 8, k1 := le64 b 8 8 }
+
+private def rotl (x b : UInt64) : UInt64 := (x <<< b) ||| (x >>> (64 - b))
+
+private def sipRound (v : UInt64 × UInt64 × UInt64 × UInt64) : UInt64 × UInt64 × UInt64 × UInt64 :=
+  let (v0, v1, v2, v3) := v
+  let v0 := v0 + v1; let v1 := rotl v1 13; let v1 := v1 ^^^ v0; let v0 := rotl v0 32
+  let v2 := v2 + v3; let v3 := rotl v3 16; let v3 := v3 ^^^ v2
+  let v0 := v0 + v3; let v3 := rotl v3 21; let v3 := v3 ^^^ v0
+  let v2 := v2 + v1; let v1 := rotl v1 17; let v1 := v1 ^^^ v2; let v2 := rotl v2 32
+  (v0, v1, v2, v3)
+
+/-- SipHash-2-4 of `msg`. -/
+def sipHash24 (k : SipKey) (msg : ByteArray) : UInt64 := Id.run do
+  let mut v := (k.k0 ^^^ 0x736f6d6570736575, k.k1 ^^^ 0x646f72616e646f6d,
+    k.k0 ^^^ 0x6c7967656e657261, k.k1 ^^^ 0x7465646279746573)
+  let full := msg.size / 8
+  for i in [0:full + 1] do
+    let m := if i < full then le64 msg (8 * i) 8
+      else le64 msg (8 * full) (msg.size % 8) ||| ((msg.size % 256).toUInt64 <<< 56)
+    let (v0, v1, v2, v3) := v
+    v := sipRound (sipRound (v0, v1, v2, v3 ^^^ m))
+    let (v0, v1, v2, v3) := v
+    v := (v0 ^^^ m, v1, v2, v3)
+  let (v0, v1, v2, v3) := v
+  let (v0, v1, v2, v3) := sipRound (sipRound (sipRound (sipRound (v0, v1, v2 ^^^ 0xff, v3))))
+  return v0 ^^^ v1 ^^^ v2 ^^^ v3
+
 /-! ## SHA-1
 
 Only for HMAC-SHA1 in TOTP (RFC 6238), which is what authenticator apps compute. HMAC does not

@@ -384,11 +384,19 @@ def withAnswers (unknown : Array String) (n : Notification) : Notification :=
   if unknown.contains n.source && n.answered == some false then { n with answered := none }
   else n
 
-/-- `GET /api/notifications`: a page of notifications, newest first. Parameters, all optional:
-    `state` (`inbox`, `unread`, `sent`, `archived`, `starred`, `all`), `direction` (`in`, the
-    default -- or `out` with `state=sent` --, `out`, `all`), `unanswered=1` (received and not
-    answered, from sources that can tell), `source`, `label`, `thread`, `q`, `sort` (`newest`,
-    `oldest`, `arrived`), `limit`, `before` (the previous page's `next`), `preview=1`. -/
+/-- A time in a query: Unix seconds, a day (`2026-12-05`, its start in UTC), or an ISO 8601
+    timestamp (`2026-12-05T08:00:00+01:00`). -/
+def parseTime (s : String) : Option Int :=
+  s.toInt? <|> parseIso8601 s <|> parseIso8601 (s ++ "T00:00:00Z")
+
+/-- `GET /api/notifications`: a page of notifications, newest first, and the cursor of the next
+    one (`next`, passed back as `before`). Filters, all optional and combinable: `state` (`inbox`,
+    `unread`, `sent`, `archived`, `starred`, `all`), `direction` (`in`, the default -- or `out`
+    with `state=sent` --, `out`, `all`), `unanswered=1` (received and not answered, from sources
+    that can tell), `source`, `kind`, `label`, `thread`, `since` and `until` (see `parseTime`;
+    `until` is exclusive), `author` and `q` (a text search, see `Angelia.Search` for the syntax;
+    a query it cannot read is a 400). Also `sort` (`newest`, `oldest`, `arrived`), `limit` (at
+    most 500) and `preview=1`. -/
 def listNotifications (ctx : AppContext) (scope : Scope) (r : Req) : ApiM ApiResponse := do
   let num (k : String) : ApiM (Option Int) := match r.query k with
     | some v => if v.isEmpty then pure none else some <$> parseId v
@@ -410,8 +418,20 @@ def listNotifications (ctx : AppContext) (scope : Scope) (r : Req) : ApiM ApiRes
     fail (.badRequest "'direction' is one of in, out, all")
   let unanswered := ["1", "true"].contains ((r.query "unanswered").getD "")
   let unknown := unknownAnswers (← outgoingStatuses ctx)
+  let search (k : String) : ApiM (Option Search.Query) := match nonEmpty k with
+    | none => pure none
+    | some v => match Search.parse v with
+      | .ok q => pure (some q)
+      | .error e => fail (.badRequest s!"'{k}': {e}")
+  let time (k : String) : ApiM (Option Int) := match nonEmpty k with
+    | none => pure none
+    | some v => match parseTime v with
+      | some t => pure (some t)
+      | none => fail (.badRequest s!"'{k}' is Unix seconds, a date or an ISO 8601 time")
   let f : Db.Filter := {
-    q := nonEmpty "q", source := nonEmpty "source", thread := nonEmpty "thread"
+    q := ← search "q", author := ← search "author", kind := nonEmpty "kind"
+    since := ← time "since", «until» := ← time "until"
+    source := nonEmpty "source", thread := nonEmpty "thread"
     label := ← num "label", before, sort, state, direction, unanswered
     unknownAnswers := unknown
     limit := ((← num "limit").map Int.toNat).getD 100

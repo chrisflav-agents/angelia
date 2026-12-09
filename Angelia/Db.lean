@@ -2,6 +2,7 @@ import SQLite
 import Std.Sync.Mutex
 import Angelia.Model
 import Angelia.Rules
+import Angelia.Search
 import Angelia.Util
 import Angelia.Vault
 import Angelia.SecondFactor
@@ -15,7 +16,8 @@ opens its own connection; WAL journalling and a busy timeout let them write alon
 
 Notification content and raw payloads are stored encrypted, and external ids and thread keys as
 keyed hashes (see `Angelia.Vault`), so everything here but the keyring needs the server unlocked.
-Text search therefore runs over decrypted rows rather than in SQL.
+Text search therefore runs on an index of keyed hashes of the words (see `Angelia.Search`), and
+checks the candidates it finds on their decrypted text.
 -/
 
 open Lean
@@ -58,11 +60,33 @@ def schemaSql : String := "
   -- Every column a list filters and sorts on, so choosing a page never reads the rows: their
   -- sealed content comes before these columns, and reading past a large one means reading it.
   CREATE INDEX IF NOT EXISTS notification_list ON notification
-    (archived, outgoing, read, starred, source, thread_key, sent_at, received_at);
+    (archived, outgoing, read, starred, source, thread_key, sent_at, received_at, kind);
   -- Whether, and when, a thread was answered (`answeredSql`): its outgoing messages' times,
   -- found without reading a row.
   CREATE INDEX IF NOT EXISTS notification_answer ON notification
     (source, thread_key, outgoing, sent_at, received_at);
+
+  -- The search index (see `Angelia.Search`): for each keyed hash of a word or prefix, the
+  -- notifications that have it, in blocks of ids (`searchBlock`): `ids` holds each one's id
+  -- within the block, two bytes big-endian, in no order. A row per notification and term would
+  -- take eight times the space of the notifications themselves.
+  CREATE TABLE IF NOT EXISTS search_block (
+    term INTEGER NOT NULL,
+    block INTEGER NOT NULL,
+    ids BLOB NOT NULL,
+    PRIMARY KEY (term, block)
+  ) WITHOUT ROWID;
+  -- The notifications indexed, and by which `Search.version`. One without an entry is not yet
+  -- indexed, and a search checks it on its text. Ids are never reused (AUTOINCREMENT), so what
+  -- the index still says of a deleted notification is never found, and what it says of the
+  -- words a notification had before a replay is ruled out on its text.
+  CREATE TABLE IF NOT EXISTS search_doc (
+    notification_id INTEGER PRIMARY KEY,
+    version INTEGER NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS notification_unindex AFTER DELETE ON notification BEGIN
+    DELETE FROM search_doc WHERE notification_id = old.id;
+  END;
 
   CREATE TABLE IF NOT EXISTS label (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -186,8 +210,10 @@ def schemaSql : String := "
 "
 
 /-- Bumped when the schema changes. Version 2 is the first with encrypted content, which earlier
-    ones cannot be migrated to; version 3 adds `notification.outgoing`. -/
-def schemaVersion : Int64 := 3
+    ones cannot be migrated to; version 3 adds `notification.outgoing`, version 4 the search
+    index (filled in the background once unlocked, see `indexPending`) and `kind` in
+    `notification_list`. -/
+def schemaVersion : Int64 := 4
 
 def connect (path : System.FilePath) : IO Conn := do
   -- Long enough to outlast any one transaction (see `withTransaction`), which a single write
@@ -205,6 +231,9 @@ def migrate (db : Conn) : IO Unit := do
     as Int64).toArray
   if tables[0]! != 0 && version[0]! == 2 then
     db.exec "ALTER TABLE notification ADD COLUMN outgoing INTEGER NOT NULL DEFAULT 0"
+  if tables[0]! != 0 && (version[0]! == 2 || version[0]! == 3) then
+    -- Made again below, with `kind`.
+    db.exec "DROP INDEX IF EXISTS notification_list"
   else if tables[0]! != 0 && version[0]! != schemaVersion then
     throw (IO.userError "the database was created by an earlier, unencrypted version of angelia; \
       move it away and let the sources fetch again")
@@ -384,6 +413,13 @@ structure PreparedNotification where
   content : ByteArray
   sentAt : Option Int64
   outgoing : Bool
+  /-- What it is found by (`Search.indexTerms`). -/
+  terms : Array Int64
+
+/-- The words of each field a search looks in. -/
+def searchFields (n : NotificationData) : Array (Array String) :=
+  #[Search.words n.title, Search.words n.author, Search.words n.body] ++
+    n.attachments.map (Search.words ·.name)
 
 def prepareNotification (source externalId : String) (n : NotificationData) :
     IO PreparedNotification := do
@@ -394,12 +430,85 @@ def prepareNotification (source externalId : String) (n : NotificationData) :
     ("threadKey", toJson n.threadKey), ("attachments", toJson n.attachments),
     ("outgoing", n.outgoing), ("recipients", n.recipients)]).compress
   return { kid, kind := n.kind, threadKey := n.threadKey.map (Vault.keyedId k source), content
-           sentAt := n.sentAt.map i64, outgoing := n.outgoing }
+           sentAt := n.sentAt.map i64, outgoing := n.outgoing
+           terms := Search.indexTerms k.search (searchFields n) }
+
+/-- How many notification ids share a row of `search_block`. -/
+def searchBlock : Nat := 1024
+
+private def searchEntry (id : Int) : ByteArray :=
+  let r := id.toNat % searchBlock
+  ByteArray.mk #[(r / 256).toUInt8, (r % 256).toUInt8]
+
+/-- The ids in a row of `search_block`. -/
+private def searchIds (block : Int64) (ids : ByteArray) : Array Nat :=
+  (Array.range (ids.size / 2)).map fun i =>
+    block.toInt.toNat * searchBlock + ids[2 * i]!.toNat * 256 + ids[2 * i + 1]!.toNat
+
+private def markIndexed (db : Conn) (id : Int) : IO Unit :=
+  db exec!"INSERT INTO search_doc (notification_id, version) VALUES ({i64 id}, {Search.version})
+    ON CONFLICT (notification_id) DO UPDATE SET version = excluded.version"
+
+/-- Record what a notification is found by. Terms it no longer has (after a replay) stay, and
+    are ruled out on its text; terms it had already are not added again. -/
+private def writeTerms (db : Conn) (id : Int) (terms : Array Int64) : IO Unit := do
+  let block := Int64.ofNat (id.toNat / searchBlock)
+  let entry := searchEntry id
+  let known := !(← (← db query!"SELECT 1 FROM search_doc WHERE notification_id = {i64 id}"
+    as Int64).toArray).isEmpty
+  let terms ← if !known then pure terms else terms.filterM fun t => do
+    let rows ← (← db query!"SELECT ids FROM search_block WHERE term = {t} AND block = {block}"
+      as ByteArray).toArray
+    return !(rows.any fun ids => (searchIds block ids).contains id.toNat)
+  let list := (toJson (terms.map (·.toInt))).compress
+  db exec!"INSERT INTO search_block (term, block, ids)
+    SELECT value, {block}, {entry} FROM json_each({list}) WHERE true
+    ON CONFLICT (term, block) DO UPDATE SET ids = ids || excluded.ids"
+  markIndexed db id
+
+/-- Record notifications never indexed before, together: each row of `search_block` they add to
+    is written once, rather than once for each of them. -/
+private def writeNewTerms (db : Conn) (docs : Array (Int × Array Int64)) : IO Unit := do
+  let mut rows : Std.HashMap (Int64 × Int64) ByteArray := {}
+  for (id, terms) in docs do
+    let block := Int64.ofNat (id.toNat / searchBlock)
+    for t in terms do
+      rows := rows.alter (t, block) fun e => some ((e.getD .empty) ++ searchEntry id)
+  for ((t, block), entries) in rows do
+    db exec!"INSERT INTO search_block (term, block, ids) VALUES ({t}, {block}, {entries})
+      ON CONFLICT (term, block) DO UPDATE SET ids = ids || excluded.ids"
+  for (id, _) in docs do markIndexed db id
+
+/-- Record what these notifications are found by (`PreparedNotification.terms`): those indexed
+    before one by one, the others together (`writeNewTerms`). In a write transaction, as part of
+    the one storing them. -/
+def writeIndex (db : Conn) (docs : Array (Int × Array Int64)) : IO Unit := do
+  let mut new := #[]
+  for (id, terms) in docs do
+    let known := !(← (← db query!"SELECT 1 FROM search_doc WHERE notification_id = {i64 id}"
+      as Int64).toArray).isEmpty
+    if known then writeTerms db id terms else new := new.push (id, terms)
+  writeNewTerms db new
+
+/-- The notifications indexed under every one of `terms`. -/
+private def searchCandidates (db : Conn) (terms : Array Int64) : IO (Array Nat) := do
+  let mut out : Option (Std.HashSet Nat) := none
+  for t in terms do
+    let rows ← (← db query!"SELECT block, ids FROM search_block WHERE term = {t}"
+      as (Int64 × ByteArray)).toArray
+    let mut hits : Std.HashSet Nat := {}
+    for (b, ids) in rows do
+      for i in searchIds b ids do
+        if out.all (·.contains i) then hits := hits.insert i
+    out := some hits
+    if hits.isEmpty then break
+  return (out.getD {}).toArray.qsort (· < ·)
 
 /-- Insert a prepared notification derived from raw event `rawId`, or refresh its derived
-    columns if it exists (a replay), leaving the user's read/archived/starred state alone. -/
+    columns if it exists (a replay), leaving the user's read/archived/starred state alone. With
+    `index := false` the caller indexes it (`writeIndex`), with others stored alongside. -/
 def upsertPrepared (db : Conn) (rawId : Int) (source : String) (p : PreparedNotification)
-    (receivedAt : Int) (read archived : Bool) : IO Int := do
+    (receivedAt : Int) (read archived : Bool) (index := true) : IO Int := do
   let rows ← (← db query!"INSERT INTO notification
       (raw_id, source, external_id, kind, thread_key, content, sent_at, received_at, read, archived,
        outgoing)
@@ -408,7 +517,9 @@ def upsertPrepared (db : Conn) (rawId : Int) (source : String) (p : PreparedNoti
     ON CONFLICT (raw_id) DO UPDATE SET kind = excluded.kind, thread_key = excluded.thread_key,
        content = excluded.content, sent_at = excluded.sent_at, outgoing = excluded.outgoing
     RETURNING id" as Int64).toArray
-  pure rows[0]!.toInt
+  let id := rows[0]!.toInt
+  if index then writeIndex db #[(id, p.terms)]
+  pure id
 
 /-- Insert the notification derived from raw event `rawId`, or refresh its derived columns if it
     exists (a replay), leaving the user's read/archived/starred state alone. -/
@@ -504,8 +615,17 @@ private def NotificationRow.toNotification (k : Vault.Keys) (r : NotificationRow
 
 /-- A notification list query. `none` means "don't filter on this". -/
 structure Filter where
-  q : Option String := none
+  /-- A text search (see `Angelia.Search`). -/
+  q : Option Search.Query := none
   source : Option String := none
+  /-- Only of this kind (`mail`, `message`, `PullRequest`, …). -/
+  kind : Option String := none
+  /-- Only by an author whose name or address has these words, in the query syntax. -/
+  author : Option Search.Query := none
+  /-- Only from this time on (Unix seconds, by the time shown: see `Notification.time`). -/
+  since : Option Int := none
+  /-- Only from before this time. -/
+  «until» : Option Int := none
   label : Option Int := none
   /-- `inbox` (not archived, not sent), `unread`, `sent`, `archived`, `starred`, or `all`. -/
   state : String := "inbox"
@@ -526,18 +646,28 @@ structure Filter where
   preview : Bool := false
 deriving Inhabited
 
+/-- Whether every notification is in the search index, as it is once `indexPending` has run:
+    each one stored since is indexed as it is stored. Until then a search also checks those not
+    yet indexed, on their text. -/
+initialize indexComplete : IO.Ref Bool ← IO.mkRef false
+
 /-- The scope's time limit as an SQL argument, evaluated now: a window moves with the clock. -/
 private def scopeMinTime (scope : Scope) : IO (Option Int64) := do
   return (scope.minTime (← nowSeconds)).map Int64.ofInt
 
-/-- One page of a notification query without the text search, in the filter's sort order.
+/-- One page of a notification query, in the filter's sort order. With `candidates` (a JSON
+    array of ids), only those, and those not yet indexed: the candidates of a text search, which
+    `listNotifications` checks on their text.
 
     In two steps, in one statement: the page is chosen sorting only ids and times, and only its
     rows are then read whole. Sorting the rows themselves -- every notification's sealed content
     carried through the sort to keep a hundred -- took seconds once the mailboxes were in. -/
-private def queryPage (db : Conn) (scope : Scope) (f : Filter) (limit : Nat) :
-    IO (Array NotificationRow) := do
+private def queryPage (db : Conn) (scope : Scope) (f : Filter) (candidates : Option String)
+    (limit : Nat) : IO (Array NotificationRow) := do
   let (srcs, lbls) := scope.sqlArgs
+  let pending := !(← indexComplete.get)
+  let since := f.since.map i64
+  let «until» := f.until.map i64
   let minT ← scopeMinTime scope
   let label := f.label.map i64
   let bt := f.before.map (i64 ·.1)
@@ -555,7 +685,17 @@ private def queryPage (db : Conn) (scope : Scope) (f : Filter) (limit : Nat) :
         THEN n.received_at ELSE n.sent_at END AS t
     FROM notification n
     WHERE ({f.source} IS NULL OR n.source = {f.source})
+      AND ({f.kind} IS NULL OR n.kind = {f.kind})
       AND ({f.thread} IS NULL OR n.thread_key = {f.thread})
+      AND ({since} IS NULL OR (CASE WHEN n.sent_at IS NULL OR n.sent_at > n.received_at
+        THEN n.received_at ELSE n.sent_at END) >= {since})
+      AND ({«until»} IS NULL OR (CASE WHEN n.sent_at IS NULL OR n.sent_at > n.received_at
+        THEN n.received_at ELSE n.sent_at END) < {«until»})
+      -- The `+` keeps SQLite scanning `notification_list` for the rest of the filter and the
+      -- order, rather than reading each candidate's row (and its sealed content) by id.
+      AND ({candidates} IS NULL OR +n.id IN (SELECT value FROM json_each({candidates}))
+          OR ({pending} AND NOT EXISTS (SELECT 1 FROM search_doc d
+            WHERE d.notification_id = n.id AND d.version = {Search.version})))
       AND ({label} IS NULL OR EXISTS (SELECT 1 FROM notification_label l
             WHERE l.notification_id = n.id AND l.label_id = {label}))
       AND ({srcs} IS NULL OR n.source IN (SELECT value FROM json_each({srcs})))
@@ -592,9 +732,10 @@ private def queryPage (db : Conn) (scope : Scope) (f : Filter) (limit : Nat) :
 /-- How much of a body a preview keeps: enough for the line a list shows of it. -/
 def previewChars : Nat := 1000
 
-/-- Run a notification query, newest first. A text search (case-insensitive, on title, body,
-    author and attachment names) decrypts candidates page by page until it has `limit` matches.
-    With `preview`, the bodies are cut (`previewChars`) once matched. -/
+/-- Run a notification query, newest first. A text search (`q`, on title, body, author and
+    attachment names; `author`) looks its words up in the index and checks the candidates on
+    their decrypted text, page by page until it has `limit` matches. With `preview`, the bodies
+    are cut (`previewChars`) once matched. -/
 def listNotifications (db : Conn) (scope : Scope) (f : Filter) : IO (Array Notification) := do
   let ns ← listMatching db scope f
   if !f.preview then return ns
@@ -604,22 +745,61 @@ where
   listMatching (db : Conn) (scope : Scope) (f : Filter) : IO (Array Notification) := do
     let k ← Vault.keys
     let limit := min f.limit 500
-    let some q := f.q.map String.toLower
-      | (← queryPage db scope f limit).mapM (·.toNotification k)
-    let pageSize := 500
+    if f.q.isNone && f.author.isNone then
+      return ← (← queryPage db scope f none limit).mapM (·.toNotification k)
+    let q : Search.Query := f.q.getD {}
+    let author : Search.Query := f.author.getD {}
+    let terms := (q.terms k.search ++ author.terms k.search).toList.eraseDups.toArray
+    let candidates := (toJson (← searchCandidates db terms)).compress
+    let mut pageSize := limit
     let mut out := #[]
     let mut f := f
     repeat
-      let rows ← queryPage db scope f pageSize
+      let rows ← queryPage db scope f (some candidates) pageSize
       for r in rows do
+        if out.size ≥ limit then break
         let n ← r.toNotification k
-        let hit (s : String) := (s.toLower.splitOn q).length > 1
-        if out.size < limit && (hit n.data.title || hit n.data.body || hit n.data.author
-            || n.data.attachments.any (hit ·.name)) then
+        if q.matches (searchFields n.data) && author.matches #[Search.words n.data.author] then
           out := out.push n
       if rows.size < pageSize || out.size ≥ limit then break
       f := { f with before := rows.back?.map fun r => (r.time.toInt, r.id.toInt) }
+      -- Candidates that do not match are few once the index is complete, many before.
+      pageSize := 500
     return out
+
+/-- Index the notifications the search index lacks (stored before there was one, or indexed by
+    an earlier `Search.version`), newest first, `batch` at a time, each batch its own short
+    transaction. Returns how many it indexed, and records the index complete. -/
+def indexPending (db : Conn) (batch : Nat := 1000) : IO Nat := do
+  let k ← Vault.keys
+  let mut done := 0
+  let mut below : Int64 := Int64.ofInt (2 ^ 62)
+  repeat
+    let rows ← (← db query!"SELECT n.id, n.source, n.external_id, n.kind, n.thread_key, n.content,
+        n.sent_at, n.received_at, n.read, n.archived, n.starred, NULL, n.received_at, NULL
+      FROM notification n WHERE n.id < {below} AND NOT EXISTS (SELECT 1 FROM search_doc d
+        WHERE d.notification_id = n.id AND d.version = {Search.version})
+      ORDER BY n.id DESC LIMIT {Int64.ofNat batch}" as NotificationRow).toArray
+    let some last := rows.back? | break
+    let prepared ← rows.mapM fun r => do
+      let (_, data) ← r.decrypt k
+      return (r.id, Search.indexTerms k.search (searchFields data))
+    withTransaction db do
+      -- Unless it was indexed meanwhile, by a replay with newer content, or deleted.
+      let new ← prepared.filterM fun (id, _) => do
+        return !(← (← db query!"SELECT 1 FROM notification n WHERE n.id = {id}
+          AND NOT EXISTS (SELECT 1 FROM search_doc d WHERE d.notification_id = n.id)"
+          as Int64).toArray).isEmpty
+      writeIndex db (new.map fun (id, terms) => (id.toInt, terms))
+      -- Indexed by an earlier version: what it has now, beside what it had.
+      for (id, terms) in prepared do
+        let stale ← (← db query!"SELECT 1 FROM search_doc WHERE notification_id = {id}
+          AND version != {Search.version}" as Int64).toArray
+        if !stale.isEmpty then writeTerms db id.toInt terms
+    done := done + rows.size
+    below := last.id
+  indexComplete.set true
+  return done
 
 /-- What a source knows a notification by, to be told it was read (see `Db.insertRefs`). -/
 structure ReadTarget where
