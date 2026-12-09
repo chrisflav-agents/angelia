@@ -3,7 +3,9 @@ import Angelia
 /-!
 # Tests
 
-Pure-function tests over recorded or hand-written protocol data. `lake test` runs them.
+Pure-function tests over recorded or hand-written protocol data, and the IMAP connector against
+`test/fake_imap.py` (which needs `python3` and `nc`) with a database in a temporary directory.
+`lake test` runs them, from the repository's root.
 -/
 
 open Lean Angelia Angelia.Mail Angelia.Imap Angelia.SecondFactor
@@ -753,6 +755,221 @@ def secondFactorCryptoTests (s : Suite) : IO Unit := do
   s.check "assertion with a flipped byte is refused"
     (verifyAssertion rp "bG9naW4tY2hhbGxlbmdl" cred cd (auth.set! 36 6) asig matches .error _)
 
+/-! ## Sent mail and answered threads, against `test/fake_imap.py` -/
+
+def mailFile (name : String) (lines : List String) (dir : System.FilePath) : IO Unit :=
+  IO.FS.writeFile (dir / name) ("\n".intercalate lines ++ "\n")
+
+/-- A mailbox: a thread answered and written to again, and a thread answered only by an older
+    message in the sent folder (`s1`), which a sync with `sentHistory := 1` leaves out. -/
+def writeMailbox (dir : System.FilePath) : IO Unit := do
+  mailFile "in1.eml" ["From: Ann <ann@example.org>", "To: me@example.org", "Subject: Plans",
+    "Message-ID: <root@example.org>", "Date: Mon, 19 Oct 2026 10:00:00 +0000", "", "Friday?"] dir
+  mailFile "in2.eml" ["From: Ann <ann@example.org>", "To: me@example.org", "Subject: Re: Plans",
+    "Message-ID: <again@example.org>", "In-Reply-To: <r1@example.org>",
+    "References: <root@example.org> <r1@example.org>", "Date: Mon, 19 Oct 2026 12:00:00 +0000",
+    "", "And Saturday?"] dir
+  mailFile "in3.eml" ["From: Bob <bob@example.org>", "To: me@example.org", "Subject: Other",
+    "Message-ID: <other@example.org>", "Date: Mon, 19 Oct 2026 10:30:00 +0000", "", "Hi"] dir
+  mailFile "s1.sent.eml" ["From: Me <me@example.org>", "To: bob@example.org", "Subject: Re: Other",
+    "Message-ID: <r0@example.org>", "In-Reply-To: <other@example.org>",
+    "References: <other@example.org>", "Date: Mon, 19 Oct 2026 10:45:00 +0000", "", "Hello"] dir
+  mailFile "s2.sent.eml" ["From: Me <me@example.org>", "To: ann@example.org", "Subject: Re: Plans",
+    "Message-ID: <r1@example.org>", "In-Reply-To: <root@example.org>",
+    "References: <root@example.org>", "Date: Mon, 19 Oct 2026 11:00:00 +0000", "", "Yes"] dir
+
+/-- Run `act` against a fake IMAP server serving `dir`, with its sent folder as `sent` says. -/
+def withFakeImap (dir : System.FilePath) (sent : String) (act : Array String → IO α) : IO α := do
+  let port := 20000 + (← IO.rand 0 20000)
+  let child ← IO.Process.spawn {
+    cmd := "python3",
+    args := #["test/fake_imap.py", dir.toString, toString port, sent],
+    stdin := .null, stdout := .null, stderr := .null }
+  let transport := #["nc", "127.0.0.1", toString port]
+  try
+    -- Up, and has read the directory.
+    for _ in [0:50] do
+      IO.sleep 100
+      let ok ← (do
+        let c ← Conn.open (.command transport)
+        c.logout : IO Unit).toBaseIO
+      if ok matches .ok _ then break
+    IO.sleep 500
+    act transport
+  finally
+    child.kill
+
+def imapCtx (dbPath : System.FilePath) (transport : Array String) (extra : List (String × Json))
+    (stop := false) : IO (ConnectorCtx × Connector.ImapSource.Settings) := do
+  let base : List (String × Json) := [("kind", "imap"), ("transport", toJson transport),
+    ("username", "me@example.org"), ("password", "x"), ("readSync", false)]
+  let settings := Json.mkObj (base ++ extra)
+  let source : SourceConfig := { name := "mail", kind := "imap", settings }
+  let ctx : ConnectorCtx := {
+    source, dbPath, db := ← Db.connect dbPath,
+    normalize := Connector.ImapSource.normalize, stop := ← IO.mkRef stop }
+  return (ctx, ← Connector.ImapSource.Settings.load "mail" dbPath settings)
+
+/-- The sent folder's state as recorded by a session that stops as soon as it has looked. -/
+def sentStateWith (dbPath : System.FilePath) (dir : System.FilePath) (sent : String)
+    (extra : List (String × Json) := []) : IO Json :=
+  withFakeImap dir sent fun transport => do
+    let (ctx, s) ← imapCtx dbPath transport extra (stop := true)
+    Connector.ImapSource.session ctx s .sent
+    Connector.ImapSource.outgoingStatus ctx.source ctx.db
+
+def answeredTests (s : Suite) : IO Unit := do
+  IO.println "answered threads"
+  s.eq "answered: a reply after it" (Db.answeredAt (some 100) 200 (some 150)) true
+  s.eq "answered: at the same time" (Db.answeredAt (some 100) 200 (some 100)) true
+  s.eq "answered: only before it" (Db.answeredAt (some 100) 200 (some 90)) false
+  s.eq "answered: nothing sent" (Db.answeredAt (some 100) 200 none) false
+  s.eq "answered: a date in the future counts as its arrival"
+    (Db.answeredAt (some 500) 200 (some 300)) true
+  s.eq "notification json: direction and answers"
+    (((toJson ({ (default : Notification) with answered := some true, lastOutgoingAt := some 5 })
+      |>.getObjValAs? String "direction").toOption))
+    (some "in")
+  let tmp ← IO.FS.createTempDir
+  let dir := tmp / "mail"
+  IO.FS.createDirAll dir
+  writeMailbox dir
+  Vault.install (← IO.getRandomBytes 32)
+  let dbPath := tmp / "test.sqlite"
+  let db ← Db.connect dbPath
+  Db.migrate db
+  let titles (f : Db.Filter) : IO (List String) := do
+    let ns ← Db.listNotifications db Scope.full { f with sort := "oldest" }
+    return ns.toList.map (·.data.title)
+  let answered (title : String) : IO (Option Bool × Option Int) := do
+    let ns ← Db.listNotifications db Scope.full { state := "all" }
+    let some n := ns.find? (·.data.title == title) | return (none, none)
+    return (n.answered, n.lastOutgoingAt)
+  withFakeImap dir "flagged" fun transport => do
+    let (ctx, st) ← imapCtx dbPath transport [("sentHistory", toJson 1)]
+    let c ← Conn.open (.command transport)
+    c.login (← st.credentials)
+    discard <| Connector.ImapSource.syncFolder ctx st c "INBOX"
+    let sent ← Connector.ImapSource.sentFolderOf st c
+    s.eq "sent folder: by \\Sent" sent (some "Sent")
+    discard <| Connector.ImapSource.syncFolder ctx st c "Sent" (outgoing := true)
+    s.eq "default list: incoming only" (← titles {}) ["Plans", "Other", "Re: Plans"]
+    s.eq "direction in" (← titles { state := "all", direction := some "in" })
+      ["Plans", "Other", "Re: Plans"]
+    s.eq "direction out: the newest sent only, with sentHistory 1"
+      (← titles { state := "all", direction := some "out" }) ["Re: Plans"]
+    s.eq "direction all: the thread together"
+      ((← Db.listNotifications db Scope.full { state := "all", direction := some "all", sort := "oldest" }).toList.map fun n => (n.data.title, n.data.outgoing))
+      [("Plans", false), ("Other", false), ("Re: Plans", true), ("Re: Plans", false)]
+    let at11 : Int := 1792407600 -- Mon, 19 Oct 2026 11:00:00 +0000
+    s.eq "the root: answered" (← answered "Plans") (some true, some at11)
+    s.eq "not answered yet" (← answered "Other") (some false, none)
+    s.eq "unanswered" (← titles { state := "all", unanswered := true }) ["Other", "Re: Plans"]
+    s.eq "unanswered leaves out sources that cannot tell"
+      (← titles { state := "all", unanswered := true, unknownAnswers := #["mail"] }) []
+    -- What was sent is not itself waiting for an answer.
+    let all ← Db.listNotifications db Scope.full { state := "all", direction := some "all" }
+    s.eq "outgoing: answered is null" ((all.filter (·.data.outgoing)).toList.map (·.answered))
+      [none]
+    -- A text search finds what was sent only when the direction asks for it.
+    let q (text : String) : Option Search.Query := (Search.parse text).toOption
+    s.eq "search: incoming only" (← titles { state := "all", direction := some "in", q := q "plans" })
+      ["Plans", "Re: Plans"]
+    let both : Db.Filter := { state := "all", direction := some "all", q := q "plans" }
+    s.eq "search: with direction all, the sent one too"
+      ((← Db.listNotifications db Scope.full { both with sort := "oldest" }).toList.map
+        (·.data.outgoing)) [false, true, false]
+    s.eq "search: a word only sent, direction in"
+      (← titles { state := "all", direction := some "in", q := q "yes" }) []
+    s.eq "search: a word only sent, direction out"
+      (← titles { state := "all", direction := some "out", q := q "yes" }) ["Re: Plans"]
+    s.eq "search: a word only sent, in the sent folder" (← titles { state := "sent", q := q "yes" })
+      ["Re: Plans"]
+    s.eq "search: and unanswered"
+      (← titles { state := "all", direction := some "in", unanswered := true, q := q "plans" })
+      ["Re: Plans"]
+    -- Answers count only if the token may see them: its labels and its time window.
+    let some plans := all.find? (·.data.title == "Plans") | s.check "the root is listed" false
+    let some reply := all.find? (·.data.outgoing) | s.check "the reply is listed" false
+    let lbl ← Db.createLabel db "scoped" "#000000"
+    Db.setLabel db plans.id lbl.id true
+    let byLabel : Scope := { labels := some #[lbl.id] }
+    let seen (scope : Scope) (title : String) : IO (Option Bool × Option Int) := do
+      let ns ← Db.listNotifications db scope { state := "all" }
+      let some n := ns.find? (·.data.title == title) | return (none, none)
+      return (n.answered, n.lastOutgoingAt)
+    s.eq "label scope: a reply outside it does not count" (← seen byLabel "Plans") (some false, none)
+    s.eq "label scope: one notification"
+      ((← Db.getNotification db byLabel plans.id).map (·.lastOutgoingAt)) (some none)
+    s.eq "label scope: unanswered"
+      ((← Db.listNotifications db byLabel { state := "all", unanswered := true }).toList.map
+        (·.data.title)) ["Plans"]
+    Db.setLabel db reply.id lbl.id true
+    s.eq "label scope: a reply inside it counts" (← seen byLabel "Plans") (some true, some at11)
+    s.eq "label scope: one notification, answered"
+      ((← Db.getNotification db byLabel plans.id).map (·.lastOutgoingAt)) (some (some at11))
+    s.eq "label scope: answered is not unanswered"
+      ((← Db.listNotifications db byLabel { state := "all", unanswered := true }).size) 0
+    Db.setLabel db reply.id lbl.id false
+    Db.setLabel db plans.id lbl.id false
+    s.eq "no time scope: the last reply" (← seen Scope.full "Re: Plans") (some false, some at11)
+    s.eq "time scope: a reply before it does not count"
+      (← seen { since := some (at11 + 60) } "Re: Plans") (some false, none)
+    -- A larger history: the older sent message is backfilled, once.
+    let (ctx2, st2) ← imapCtx dbPath transport [("sentHistory", toJson 5)]
+    let n ← Connector.ImapSource.syncFolder ctx2 st2 c "Sent" (outgoing := true)
+    s.eq "backfill: the older sent message" n 1
+    s.eq "backfilled: answered" (← answered "Other") (some true, some 1792406700)
+    s.eq "unanswered after the backfill" (← titles { state := "all", unanswered := true })
+      ["Re: Plans"]
+    s.eq "backfill runs once" (← Connector.ImapSource.syncFolder ctx2 st2 c "Sent" (outgoing := true)) 0
+    -- In a thread: the incoming and outgoing messages.
+    let some root := (← Db.listNotifications db Scope.full { state := "all" }).find?
+      (·.data.title == "Plans") | s.check "the root is listed" false
+    s.eq "thread view"
+      (← titles { state := "all", direction := some "all", thread := root.data.threadKey }).length 3
+    c.logout
+  -- What /api/sources reports.
+  s.eq "sent folder: indexed"
+    ((← sentStateWith dbPath dir "flagged").getObjValAs? String "folder" |>.toOption) (some "Sent")
+  let unflagged ← sentStateWith dbPath dir "unflagged"
+  s.eq "sent folder: found by name" (unflagged.getObjValAs? String "folder" |>.toOption)
+    (some "Sent Items")
+  s.check "found by name: answers known" (Connector.answersKnown unflagged)
+  let none_ ← sentStateWith dbPath dir "none"
+  s.eq "no sent folder: missing" (none_.getObjValAs? String "state" |>.toOption) (some "missing")
+  s.check "missing: answers unknown" (!Connector.answersKnown none_)
+  let refused ← sentStateWith dbPath dir "refused"
+  s.eq "a sent folder that will not open: missing"
+    (refused.getObjValAs? String "state" |>.toOption) (some "missing")
+  s.check "with the server's answer"
+    (((refused.getObjValAs? String "detail").toOption.getD "").startsWith "IMAP EXAMINE failed")
+    refused.compress
+  let configured ← sentStateWith dbPath dir "unflagged" [("sentFolder", "Archive/Sent")]
+  s.eq "sentFolder is a fallback after \\Sent, before the default names"
+    (configured.getObjValAs? String "detail" |>.toOption |>.map (·.startsWith "IMAP EXAMINE failed"))
+    (some true)
+  let off := ({ name := "m", kind := "imap", settings := Json.mkObj [("syncSent", false)] } : SourceConfig)
+  s.eq "syncSent off" ((← Connector.ImapSource.outgoingStatus off db).getObjValAs? String "state"
+    |>.toOption) (some "off")
+  -- Per kind, and how the API shows it.
+  let status (kind : String) (settings : Json) : IO Json := do
+    let some k := Connector.kind? kind | return Json.null
+    k.outgoing { name := "x", kind, settings } db
+  s.check "zulip: answers known" (Connector.answersKnown (← status "zulip" (Json.mkObj [])))
+  s.check "github: answers unknown" (!Connector.answersKnown (← status "github" (Json.mkObj [])))
+  s.check "ingest: unknown by default" (!Connector.answersKnown (← status "ingest" (Json.mkObj [])))
+  s.check "ingest: known with pushesOutgoing"
+    (Connector.answersKnown (← status "ingest" (Json.mkObj [("pushesOutgoing", true)])))
+  s.eq "unknown answers" (Server.unknownAnswers #[("a", Json.mkObj [("state", "indexed")]),
+    ("b", Json.mkObj [("state", "missing")])]) #["b"]
+  let n : Notification := { (default : Notification) with source := "b", answered := some false }
+  s.eq "not answered, where it cannot be known: null" (Server.withAnswers #["b"] n).answered none
+  s.eq "answered stays answered" (Server.withAnswers #["b"] { n with answered := some true }).answered
+    (some true)
+  s.eq "not answered, where it can be known" (Server.withAnswers #["a"] n).answered (some false)
+  IO.FS.removeDirAll tmp
+
 def main : IO UInt32 := do
   let s : Suite := { failures := ← IO.mkRef #[] }
   mimeTests s
@@ -770,6 +987,7 @@ def main : IO UInt32 := do
   changeTests s
   oauthTests s
   secondFactorCryptoTests s
+  answeredTests s
   let failures ← s.failures.get
   if failures.isEmpty then
     IO.println "all tests passed"

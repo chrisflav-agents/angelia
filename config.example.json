@@ -17,6 +17,8 @@
       "folders": ["INBOX"],
       "initialSync": 50,
       "displayName": "Me Example",
+      "syncSent": true,
+      "sentHistory": 1000,
       "smtp": { "host": "smtp.example.org", "port": 465 }
     },
     {

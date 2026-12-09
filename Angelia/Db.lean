@@ -61,6 +61,10 @@ def schemaSql : String := "
   -- sealed content comes before these columns, and reading past a large one means reading it.
   CREATE INDEX IF NOT EXISTS notification_list ON notification
     (archived, outgoing, read, starred, source, thread_key, sent_at, received_at, kind);
+  -- Whether, and when, a thread was answered (`answeredSql`): its outgoing messages' times,
+  -- found without reading a row.
+  CREATE INDEX IF NOT EXISTS notification_answer ON notification
+    (source, thread_key, outgoing, sent_at, received_at);
 
   -- The search index (see `Angelia.Search`): for each keyed hash of a word or prefix, the
   -- notifications that have it, in blocks of ids (`searchBlock`): `ids` holds each one's id
@@ -324,6 +328,13 @@ def setReadByRefs (db : Conn) (source : String) (refs : Array String) (read : Bo
     RETURNING id" as Int64).toArray
   return rows.map (·.toInt)
 
+/-- Which of these refs of `source` are recorded: where messages already stored are. -/
+def knownRefs (db : Conn) (source : String) (refs : Array String) : IO (Array String) := do
+  if refs.isEmpty then return #[]
+  let list := (toJson refs).compress
+  (← db query!"SELECT ref FROM ref WHERE source = {source}
+    AND ref IN (SELECT value FROM json_each({list}))" as String).toArray
+
 /-- Those of `refs` whose notification is read here. -/
 def refsRead (db : Conn) (source : String) (refs : Array String) : IO (Array String) := do
   if refs.isEmpty then return #[]
@@ -555,6 +566,8 @@ private structure NotificationRow where
   starred : Bool
   labels : Option String
   time : Int64
+  /-- When its thread was last answered: the time of the thread's latest outgoing message. -/
+  lastOutgoing : Option Int64
 deriving SQLite.Row, Inhabited
 
 /-- The decrypted content: the external id and the normalised fields, with the thread key in the
@@ -571,6 +584,21 @@ private def NotificationRow.decrypt (k : Vault.Keys) (r : NotificationRow) :
       outgoing := (j.getObjValAs? Bool "outgoing").toOption.getD false
       recipients := (str "recipients").getD "" })
 
+/-- The time a notification is shown by, whatever the list's sort: when it was sent, unless
+    that is unknown or later than its arrival. What answers are compared with. -/
+def shownTime (sentAt : Option Int) (receivedAt : Int) : Int :=
+  match sentAt with
+  | some t => if t > receivedAt then receivedAt else t
+  | none => receivedAt
+
+/-- Whether a message was answered: something was sent in its thread at or after it, given the
+    time of the thread's latest outgoing message. So in a thread answered and then written to
+    again, the newer messages are unanswered and the older ones answered. -/
+def answeredAt (sentAt : Option Int) (receivedAt : Int) (lastOutgoing : Option Int) : Bool :=
+  match lastOutgoing with
+  | some t => t ≥ shownTime sentAt receivedAt
+  | none => false
+
 /-- As the API shows it. The thread key is the keyed hash, which groups just as well. -/
 private def NotificationRow.toNotification (k : Vault.Keys) (r : NotificationRow) :
     IO Notification := do
@@ -580,7 +608,12 @@ private def NotificationRow.toNotification (k : Vault.Keys) (r : NotificationRow
            receivedAt := r.receivedAt.toInt, read := r.read, archived := r.archived
            starred := r.starred
            labels := ((r.labels.getD "").splitOn ",").filterMap String.toInt? |>.toArray
-           time := r.time.toInt }
+           time := r.time.toInt
+           lastOutgoingAt := r.lastOutgoing.map (·.toInt)
+           -- What was sent is not itself waiting for an answer.
+           answered := if data.outgoing then none
+             else some (answeredAt (r.sentAt.map (·.toInt)) r.receivedAt.toInt
+               (r.lastOutgoing.map (·.toInt))) }
 
 /-- A notification list query. `none` means "don't filter on this". -/
 structure Filter where
@@ -598,6 +631,12 @@ structure Filter where
   label : Option Int := none
   /-- `inbox` (not archived, not sent), `unread`, `sent`, `archived`, `starred`, or `all`. -/
   state : String := "inbox"
+  /-- `in` (received only), `out` (sent only), or `all`; `none` leaves it to `state`. -/
+  direction : Option String := none
+  /-- Only received messages not answered (`answeredAt`), from sources other than these: the
+      ones that cannot tell (they do not store what is sent, `Connector.Kind.outgoing`). -/
+  unanswered : Bool := false
+  unknownAnswers : Array String := #[]
   thread : Option String := none
   /-- `newest` (by the time it was sent), `oldest`, or `arrived` (newest by when it arrived). -/
   sort : String := "newest"
@@ -636,10 +675,17 @@ private def queryPage (db : Conn) (scope : Scope) (f : Filter) (candidates : Opt
   let bt := f.before.map (i64 ·.1)
   let bid := f.before.map (i64 ·.2)
   let limit : Int64 := Int64.ofNat limit
+  let unknown := (toJson f.unknownAnswers).compress
   (← db query!"SELECT n.id, n.source, n.external_id, n.kind, n.thread_key,
       n.content, n.sent_at, n.received_at, n.read, n.archived, n.starred,
       (SELECT group_concat(label_id) FROM notification_label WHERE notification_id = n.id),
-      page.t
+      page.t, (SELECT max(CASE WHEN o.sent_at IS NULL OR o.sent_at > o.received_at THEN o.received_at
+        ELSE o.sent_at END) FROM notification o
+        WHERE o.source = n.source AND o.thread_key = n.thread_key AND o.outgoing = 1
+          AND ({lbls} IS NULL OR EXISTS (SELECT 1 FROM notification_label ol
+            WHERE ol.notification_id = o.id AND ol.label_id IN (SELECT value FROM json_each({lbls}))))
+          AND ({minT} IS NULL OR (CASE WHEN o.sent_at IS NULL OR o.sent_at > o.received_at
+            THEN o.received_at ELSE o.sent_at END) >= {minT}))
     FROM (SELECT id, t FROM (SELECT n.id,
       CASE WHEN {f.sort} = 'arrived' OR n.sent_at IS NULL OR n.sent_at > n.received_at
         THEN n.received_at ELSE n.sent_at END AS t
@@ -669,7 +715,18 @@ private def queryPage (db : Conn) (scope : Scope) (f : Filter) (candidates : Opt
         WHEN 'sent' THEN n.outgoing = 1
         WHEN 'archived' THEN n.archived = 1
         WHEN 'starred' THEN n.starred = 1
-        ELSE 1 END)
+        ELSE 1 END
+      AND CASE {f.direction} WHEN 'in' THEN n.outgoing = 0 WHEN 'out' THEN n.outgoing = 1
+        ELSE 1 END
+      AND (NOT {f.unanswered} OR (n.outgoing = 0
+        AND n.source NOT IN (SELECT value FROM json_each({unknown}))
+        AND NOT EXISTS (SELECT 1 FROM notification o
+          WHERE o.source = n.source AND o.thread_key = n.thread_key AND o.outgoing = 1
+            AND ({lbls} IS NULL OR EXISTS (SELECT 1 FROM notification_label ol
+              WHERE ol.notification_id = o.id AND ol.label_id IN (SELECT value FROM json_each({lbls}))))
+            AND (CASE WHEN o.sent_at IS NULL OR o.sent_at > o.received_at THEN o.received_at
+              ELSE o.sent_at END) >= (CASE WHEN n.sent_at IS NULL OR n.sent_at > n.received_at
+              THEN n.received_at ELSE n.sent_at END)))))
     WHERE {bt} IS NULL OR CASE WHEN {f.sort} = 'oldest'
       THEN t > {bt} OR (t = {bt} AND id > {bid})
       ELSE t < {bt} OR (t = {bt} AND id < {bid}) END
@@ -727,7 +784,7 @@ def indexPending (db : Conn) (batch : Nat := 1000) : IO Nat := do
   let mut below : Int64 := Int64.ofInt (2 ^ 62)
   repeat
     let rows ← (← db query!"SELECT n.id, n.source, n.external_id, n.kind, n.thread_key, n.content,
-        n.sent_at, n.received_at, n.read, n.archived, n.starred, NULL, n.received_at
+        n.sent_at, n.received_at, n.read, n.archived, n.starred, NULL, n.received_at, NULL
       FROM notification n WHERE n.id < {below} AND NOT EXISTS (SELECT 1 FROM search_doc d
         WHERE d.notification_id = n.id AND d.version = {Search.version})
       ORDER BY n.id DESC LIMIT {Int64.ofNat batch}" as NotificationRow).toArray
@@ -768,7 +825,7 @@ def readTargets (db : Conn) (ids : Array Int) : IO (Array ReadTarget) := do
   let k ← Vault.keys
   ids.filterMapM fun id => do
     let rows ← (← db query!"SELECT n.id, n.source, n.external_id, n.kind, n.thread_key, n.content,
-        n.sent_at, n.received_at, n.read, n.archived, n.starred, NULL, n.received_at
+        n.sent_at, n.received_at, n.read, n.archived, n.starred, NULL, n.received_at, NULL
       FROM notification n WHERE n.id = {i64 id}" as NotificationRow).toArray
     let some r := rows[0]? | return none
     let (externalId, data) ← r.decrypt k
@@ -785,7 +842,13 @@ def getNotification (db : Conn) (scope : Scope) (id : Int) : IO (Option Notifica
       n.sent_at, n.received_at, n.read, n.archived, n.starred,
       (SELECT group_concat(label_id) FROM notification_label WHERE notification_id = n.id),
       CASE WHEN n.sent_at IS NULL OR n.sent_at > n.received_at THEN n.received_at
-        ELSE n.sent_at END
+        ELSE n.sent_at END, (SELECT max(CASE WHEN o.sent_at IS NULL OR o.sent_at > o.received_at THEN o.received_at
+        ELSE o.sent_at END) FROM notification o
+        WHERE o.source = n.source AND o.thread_key = n.thread_key AND o.outgoing = 1
+          AND ({lbls} IS NULL OR EXISTS (SELECT 1 FROM notification_label ol
+            WHERE ol.notification_id = o.id AND ol.label_id IN (SELECT value FROM json_each({lbls}))))
+          AND ({minT} IS NULL OR (CASE WHEN o.sent_at IS NULL OR o.sent_at > o.received_at
+            THEN o.received_at ELSE o.sent_at END) >= {minT}))
     FROM notification n WHERE n.id = {i64 id}
       AND ({srcs} IS NULL OR n.source IN (SELECT value FROM json_each({srcs})))
       AND ({lbls} IS NULL OR EXISTS (SELECT 1 FROM notification_label sl
@@ -945,7 +1008,7 @@ def rerunRules (db : Conn) : IO Nat := withTransaction db do
   db.exec "DELETE FROM notification_label WHERE rule_id IS NOT NULL"
   let k ← Vault.keys
   let rows ← (← db query!"SELECT n.id, n.source, n.external_id, n.kind, n.thread_key, n.content,
-      n.sent_at, n.received_at, n.read, n.archived, n.starred, NULL, n.received_at
+      n.sent_at, n.received_at, n.read, n.archived, n.starred, NULL, n.received_at, NULL
     FROM notification n" as NotificationRow).toArray
   let mut matched := 0
   for r in rows do
