@@ -18,7 +18,8 @@ runs can also read the credentials the sources need, and with them the mail itse
 What stays in the clear is what the server must query on: sources, kinds, timestamps, flags and
 labels, plus rules, views, cursors and health. External ids and thread keys are stored only as
 keyed hashes (HMAC under a key derived from the data key), which keeps deduplication and thread
-grouping working without revealing message ids.
+grouping working without revealing message ids. The search index, likewise, holds keyed hashes
+of words (see `Angelia.Search`).
 
 The login password is checked against a salted PBKDF2 hash in the configuration, in the format
 `pbkdf2-sha256$<iterations>$<salt hex>$<hash hex>`.
@@ -73,10 +74,13 @@ structure Keys where
   dataKey : ByteArray
   content : ByteArray
   ids : ByteArray
+  /-- The search index's terms (see `Angelia.Search`). -/
+  search : Crypto.SipKey
 
 def Keys.derive (dataKey : ByteArray) : Keys :=
   { dataKey, content := Crypto.hmac dataKey "angelia content"
-    ids := Crypto.hmac dataKey "angelia ids" }
+    ids := Crypto.hmac dataKey "angelia ids"
+    search := .ofBytes (Crypto.hmac dataKey "angelia search") }
 
 initialize current : IO.Ref (Option Keys) ← IO.mkRef none
 

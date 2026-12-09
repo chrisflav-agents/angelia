@@ -497,6 +497,169 @@ def vaultTests (s : Suite) : IO Unit := do
   s.eq "content roundtrips" (← Vault.open k "row 1" c) "Grüße"
   s.check "content is bound to its row" ((← (Vault.open k "row 2" c).toBaseIO) matches .error _)
 
+def searchTests (s : Suite) : IO Unit := do
+  IO.println "search: words and queries"
+  s.eq "case and umlauts fold" (Search.words "Müller, MÜLLER; Mueller muller")
+    #["muller", "muller", "muller", "muller"]
+  s.eq "sharp s, accents, ligatures" (Search.words "Straße Café Æsop ẞ")
+    #["strasse", "cafe", "asop", "ss"]
+  s.eq "punctuation separates" (Search.words "anna@faber.example: e-mail — „Grüße“ (2026)")
+    #["anna", "faber", "example", "e", "mail", "grusse", "2026"]
+  s.eq "other scripts stay" (Search.words "Привет мир") #["Привет", "мир"]
+  let w (word : String) (p := false) : Search.Piece := { word, isPrefix := p }
+  s.eq "words" (Search.parse "Bootcamp  Bonn").toOption (some { must := #[#[w "bootcamp"], #[w "bonn"]] })
+  s.eq "phrase" (Search.parse "\"Bootcamp Bonn\" faber").toOption
+    (some { must := #[#[w "bootcamp", w "bonn"], #[w "faber"]] })
+  s.eq "prefix" (Search.parse "boot*").toOption (some { must := #[#[w "boot" true]] })
+  s.eq "prefix in a phrase" (Search.parse "\"bootcamp bon*\"").toOption
+    (some { must := #[#[w "bootcamp", w "bon" true]] })
+  s.eq "punctuated term is a phrase" (Search.parse "anna@faber.example").toOption
+    (some { must := #[#[w "anna", w "faber", w "example"]] })
+  s.eq "exclusion" (Search.parse "bonn -bootcamp -\"x y\"").toOption
+    (some { must := #[#[w "bonn"]], mustNot := #[#[w "bootcamp"], #[w "x", w "y"]] })
+  s.eq "unterminated quote runs to the end" (Search.parse "\"a b").toOption
+    (some { must := #[#[w "a", w "b"]] })
+  s.check "short prefix refused" (Search.parse "b*" matches .error _)
+  s.check "short once folded" (Search.parse "äe*" matches .error _)
+  s.check "only exclusions refused" (Search.parse "-bonn" matches .error _)
+  s.check "nothing to search refused" (Search.parse " !!! " matches .error _)
+  let doc := #[Search.words "Bootcamp in Bonn", Search.words "Anna Faber <anna@faber.example>",
+    Search.words "Die Anmeldung zum Bootcamp Bonn läuft. Grüße, Jürgen Müller", Search.words "plan.pdf"]
+  let hit (q : String) := match Search.parse q with
+    | .ok q => q.matches doc
+    | .error _ => false
+  s.check "word" (hit "bootcamp")
+  s.check "words anywhere" (hit "faber anmeldung pdf")
+  s.check "whole words only" (!hit "boot")
+  s.check "prefix" (hit "boot*" && hit "anmeld*" && hit "BOOTCAMP*")
+  s.check "phrase" (hit "\"bootcamp bonn\"" && hit "\"in bonn\"")
+  s.check "phrase words apart" (!hit "\"bonn bootcamp\"")
+  s.check "phrase does not span fields" (!hit "\"bonn anna\"")
+  s.check "umlauts either way" (hit "mueller" && hit "MÜLLER" && hit "muller" && hit "grüsse"
+    && hit "laeuft")
+  s.check "exclusion" (!hit "bonn -faber" && hit "bonn -hamburg")
+  s.check "every term" (!hit "bootcamp hamburg")
+  -- The reference vectors of the SipHash paper: key 00 01 … 0f, messages 00 01 … of each length.
+  let sk := Crypto.SipKey.ofBytes (ByteArray.mk ((List.range 16).map (·.toUInt8)).toArray)
+  let msg (n : Nat) := ByteArray.mk ((List.range n).map (·.toUInt8)).toArray
+  s.eq "siphash, empty" (Crypto.sipHash24 sk (msg 0)) 0x726fdb47dd0e0e31
+  s.eq "siphash, one byte" (Crypto.sipHash24 sk (msg 1)) 0x74f839c593dc67fd
+  s.eq "siphash, fifteen bytes" (Crypto.sipHash24 sk (msg 15)) 0xa129ca6149be45e5
+  let hk := sk
+  -- What a matching query looks up is always in what the document is indexed under.
+  let terms := Search.indexTerms hk doc
+  for q in ["bootcamp", "bo*", "mue*", "boo*", "boot*", "bootc*", "bootcamp*", "\"bootcamp bon*\"", "mueller",
+      "anna@faber.example", "Grüße", "pla*"] do
+    match Search.parse q with
+    | .ok pq => s.check s!"index covers '{q}'" (pq.matches doc && (pq.terms hk).all terms.contains)
+    | .error e => s.check s!"index covers '{q}'" false e
+  s.check "terms are distinct" (terms.toList.eraseDups.length == terms.size)
+  s.check "terms fit six bytes" (terms.all fun t => 0 ≤ t && t < 2 ^ 47)
+  s.eq "time: seconds" (Server.parseTime "1796000000") (some 1796000000)
+  s.eq "time: a day" (Server.parseTime "2026-12-05") (some 1796428800)
+  s.eq "time: ISO 8601" (Server.parseTime "2026-12-05T01:00:00+01:00") (some 1796428800)
+  s.eq "time: garbage" (Server.parseTime "yesterday") none
+
+/-- The search index in a database: kept in step with inserts, replays and deletes, filled for
+    notifications stored before it, and queried with filters and paging. -/
+def searchDbTests (s : Suite) : IO Unit := do
+  IO.println "search: database"
+  let dir ← IO.FS.createTempDir
+  let db ← Db.connect (dir / "test.sqlite")
+  Db.migrate db
+  Vault.install (← IO.getRandomBytes 32)
+  let t0 := 1796000000
+  let add (i : Nat) (src kind author title body : String) : IO Int := do
+    let ev : RawEvent := { externalId := s!"e{i}", payload := Json.str "" }
+    let some rawId ← Db.insertRaw db src ev (t0 + i * 100) | throw (IO.userError "duplicate")
+    Db.upsertNotification db rawId src ev.externalId
+      { kind, author, title, body, sentAt := some (t0 + i * 100) } (t0 + i * 100) false false
+  let a ← add 1 "mail" "mail" "Anna Faber <anna@faber.example>" "Bootcamp" "Anmeldung zum Bootcamp in Bonn"
+  let b ← add 2 "mail" "mail" "Jürgen Müller <jm@example.org>" "Re: Bootcamp" "Das Bootcamp Bonn beginnt"
+  let c ← add 3 "zulip" "message" "Anna Faber" "#lean > bootcamp" "bonn? bootcamps are fun"
+  let d ← add 4 "github" "PullRequest" "faber-bot" "Fix the boot loader" "nothing about camps"
+  let e ← add 5 "mail" "mail" "Clara Klein" "Woche" "Grüße aus Köln"
+  let ids (f : Db.Filter) : IO (Array Int) := do
+    return (← Db.listNotifications db Scope.full { f with state := "all" }).map (·.id)
+  let q (text : String) : Option Search.Query := (Search.parse text).toOption
+  Db.indexComplete.set true
+  s.eq "word" (← ids { q := q "bootcamp" }) #[c, b, a]
+  s.eq "case and umlauts" (← ids { q := q "MUELLER" }) #[b]
+  s.eq "umlauts in the text and the query" (← ids { q := q "grüsse koeln" }) #[e]
+  s.eq "prefix" (← ids { q := q "bootc*" }) #[c, b, a]
+  s.eq "prefix of six and more" (← ids { q := q "bootcam*" }) #[c, b, a]
+  s.eq "prefix of two" (← ids { q := q "bo*" }) #[d, c, b, a]
+  s.eq "prefix of folded umlaut" (← ids { q := q "mue*" }) #[b]
+  s.eq "phrase" (← ids { q := q "\"bootcamp bonn\"" }) #[b]
+  s.eq "both words, apart" (← ids { q := q "bootcamp bonn" }) #[c, b, a]
+  s.eq "exclusion" (← ids { q := q "bootcamp -faber" }) #[b]
+  s.eq "attachment-less author words" (← ids { q := q "faber" }) #[d, c, a]
+  s.eq "no match" (← ids { q := q "hamburg" }) #[]
+  s.eq "source" (← ids { q := q "faber", source := some "mail" }) #[a]
+  s.eq "kind" (← ids { q := q "faber", kind := some "PullRequest" }) #[d]
+  s.eq "kind without q" (← ids { kind := some "message" }) #[c]
+  s.eq "author" (← ids { author := q "faber" }) #[d, c, a]
+  s.eq "author phrase" (← ids { author := q "\"anna faber\"" }) #[c, a]
+  s.eq "author with q" (← ids { author := q "faber", q := q "bonn*" }) #[c, a]
+  s.eq "author and source" (← ids { author := q "faber", source := some "zulip" }) #[c]
+  s.eq "since" (← ids { q := q "faber", since := some (t0 + 300) }) #[d, c]
+  s.eq "until, exclusive" (← ids { q := q "faber", «until» := some (t0 + 300) }) #[a]
+  s.eq "since and until" (← ids { since := some (t0 + 200), «until» := some (t0 + 400) }) #[c, b]
+  let inScope ← Db.listNotifications db { sources := some #["zulip"] } { state := "all", q := q "faber" }
+  s.eq "scope applies" (inScope.map (·.id)) #[c]
+  -- Paging: two at a time, by the cursor of the last one.
+  let mut seen := #[]
+  let mut before := none
+  repeat
+    let page ← Db.listNotifications db Scope.full
+      { state := "all", q := q "bootc*", limit := 2, before }
+    seen := seen ++ page.map (·.id)
+    let some last := page.back? | break
+    if page.size < 2 then break
+    before := some (last.time, last.id)
+  s.eq "paged" seen #[c, b, a]
+  s.eq "oldest first" (← ids { q := q "bootc*", sort := "oldest" }) #[a, b, c]
+  -- A replay changes what is found.
+  let some raw := (← (← db query!"SELECT raw_id FROM notification WHERE id = {Int64.ofInt e}"
+    as Int64).toArray)[0]? | s.check "raw id" false
+  let changed : NotificationData :=
+    { kind := "mail", author := "Clara Klein", title := "Woche", body := "Grüße aus Hamburg" }
+  discard <| Db.upsertNotification db raw.toInt "mail" "e5"
+    { changed with sentAt := some (t0 + 500) } (t0 + 500) false false
+  s.eq "replay: new words" (← ids { q := q "hamburg" }) #[e]
+  s.eq "replay: old words gone" (← ids { q := q "koln" }) #[]
+  let blockSize := (← (← db query!"SELECT sum(length(ids)) FROM search_block" as Int64).toArray)[0]!
+  discard <| Db.upsertNotification db raw.toInt "mail" "e5"
+    { changed with sentAt := some (t0 + 500) } (t0 + 500) false false
+  s.eq "replay of the same: nothing added"
+    (← (← db query!"SELECT sum(length(ids)) FROM search_block" as Int64).toArray)[0]! blockSize
+  let indexed (id : Int) : IO Bool := do
+    return !(← (← db query!"SELECT 1 FROM search_doc WHERE notification_id = {Int64.ofInt id}"
+      as Int64).toArray).isEmpty
+  s.check "indexed" (← indexed d)
+  s.eq "found before the delete" (← ids { q := q "loader" }) #[d]
+  db exec!"DELETE FROM notification WHERE id = {Int64.ofInt d}"
+  s.check "delete: no longer indexed" (!(← indexed d))
+  s.eq "delete: not found" (← ids { q := q "loader" }) #[]
+  -- A database from before the index: version 3, nothing indexed.
+  db.exec "DROP TABLE search_block; DROP TABLE search_doc; DROP TRIGGER notification_unindex;
+    DROP INDEX notification_list; CREATE INDEX notification_list ON notification
+    (archived, outgoing, read, starred, source, thread_key, sent_at, received_at);
+    PRAGMA user_version = 3"
+  Db.migrate db
+  s.eq "migrated" (← (← db query!"PRAGMA user_version" as Int64).toArray) #[4]
+  let idx ← (← db query!"SELECT sql FROM sqlite_master WHERE name = 'notification_list'"
+    as String).toArray
+  s.check "list index has kind" (idx.any (·.endsWith "received_at, kind)"))
+  Db.indexComplete.set false
+  s.eq "before indexing: found on the text" (← ids { q := q "bootcamp" }) #[c, b, a]
+  s.eq "indexing" (← Db.indexPending db (batch := 2)) 4
+  s.check "indexed then" (← Db.indexComplete.get)
+  s.eq "after indexing" (← ids { q := q "bootcamp" }) #[c, b, a]
+  s.eq "after indexing, prefix" (← ids { q := q "bootc*", source := some "zulip" }) #[c]
+  s.eq "nothing left to index" (← Db.indexPending db) 0
+  IO.FS.removeDirAll dir
+
 def changeTests (s : Suite) : IO Unit := do
   IO.println "changes"
   let (start, _) ← changesSince 0
@@ -600,6 +763,8 @@ def main : IO UInt32 := do
   githubTests s
   ruleTests s
   scopeTests s
+  searchTests s
+  searchDbTests s
   cryptoTests s
   vaultTests s
   changeTests s

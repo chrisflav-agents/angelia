@@ -17,3 +17,8 @@ lean_exe angelia where
 
 lean_exe test where
   root := `Tests
+
+/-- `lake exe bench [db] [count]`: search timings on generated notifications. -/
+lean_exe bench where
+  root := `Bench
+  srcDir := "bench"
