@@ -102,6 +102,17 @@ structure SavedDraft where
   folder : String
 deriving Inhabited, Repr, BEq, ToJson, FromJson
 
+/-- What deleting a draft did (`Connector.Kind.deleteDraft`). -/
+inductive DraftDeletion where
+  /-- It was not there any more: sent or deleted elsewhere. -/
+  | gone
+  /-- It was removed. -/
+  | removed
+  /-- It was only marked for deletion (`\Deleted`), for the user's mail program to remove: the
+      server cannot remove one message alone without removing others marked so too. -/
+  | marked
+deriving Inhabited, Repr, BEq
+
 /-- A stored notification. -/
 structure Notification where
   id : Int

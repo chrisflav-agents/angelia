@@ -157,16 +157,25 @@ def quotedPrintableEncode (text : String) : String :=
   let lines := (text.replace "\r\n" "\n").splitOn "\n"
   "\r\n".intercalate (lines.map line)
 
-/-- Standard base64 in lines of 76 characters, CRLF between them, as MIME bodies are written. -/
-def base64Lines (b : ByteArray) : String :=
-  let enc := Imap.base64Encode b
-  let rec go (cs : List Char) (acc : List String) (fuel : Nat) : List String :=
-    match fuel with
-    | 0 => acc.reverse
-    | fuel + 1 =>
-      if cs.isEmpty then acc.reverse
-      else go (cs.drop 76) (String.ofList (cs.take 76) :: acc) fuel
-  "\r\n".intercalate (go enc.toList [] (enc.length / 76 + 1))
+/-- Standard base64 in lines of 76 characters, CRLF between them, as MIME bodies are written.
+    Written byte by byte into one buffer: an attachment can be megabytes, and a list of its
+    characters would take dozens of bytes each. -/
+def base64Lines (b : ByteArray) : String := Id.run do
+  let alphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toUTF8
+  let mut out := ByteArray.emptyWithCapacity ((b.size + 2) / 3 * 4 + b.size / 57 * 2 + 4)
+  let mut i := 0
+  while i < b.size do
+    if i > 0 && i % 57 == 0 then out := (out.push 13).push 10
+    let b0 := b[i]!.toUInt32
+    let b1 := if i + 1 < b.size then b[i + 1]!.toUInt32 else 0
+    let b2 := if i + 2 < b.size then b[i + 2]!.toUInt32 else 0
+    let n := (b0 <<< 16) ||| (b1 <<< 8) ||| b2
+    out := out.push alphabet[((n >>> 18) &&& 63).toNat]!
+    out := out.push alphabet[((n >>> 12) &&& 63).toNat]!
+    out := out.push (if i + 1 < b.size then alphabet[((n >>> 6) &&& 63).toNat]! else 61)
+    out := out.push (if i + 2 < b.size then alphabet[(n &&& 63).toNat]! else 61)
+    i := i + 3
+  return String.fromUTF8! out
 
 /-- A `filename` (or `name`) parameter: quoted if it is ASCII, else RFC 2231's `filename*` in
     UTF-8 with percent escapes, which mail programs read. Line breaks and controls are dropped. -/

@@ -614,6 +614,9 @@ def draftTests (s : Suite) : IO Unit := do
   s.check "content type with a line break is refused" (!validContentType "text/plain\r\nBcc: x@y.org")
   s.check "base64" (Server.isBase64 "aGVs\r\nbG8gd29y\r\nbGQ=" && Server.isBase64 "")
   s.check "not base64" (!Server.isBase64 "hello world" && !Server.isBase64 "aGk" && !Server.isBase64 "a===")
+  s.check "padding only at the end" (!Server.isBase64 "aG==aGk=" && !Server.isBase64 "a=b=")
+  s.eq "base64 sizes" (#["", "aGk=", "aGVsbG8=", "aGVs\r\nbG8gd29y\r\nbGQ=", "aGVsbG8hIQ=="].map
+    Server.base64Size?) #[some 0, some 2, some 5, some 11, some 7]
   s.eq "file name, ASCII" (fileParam "filename" "a \"b\".txt") "filename=\"a \\\"b\\\".txt\""
   s.eq "file name, UTF-8 (RFC 2231)" (fileParam "filename" "Prüfung 1.pdf")
     "filename*=UTF-8''Pr%C3%BCfung%201.pdf"
@@ -621,6 +624,11 @@ def draftTests (s : Suite) : IO Unit := do
   let big := ByteArray.mk ((List.range 200).toArray.map (·.toUInt8))
   s.check "base64 lines of at most 76" ((base64Lines big).splitOn "\r\n" |>.all (·.length ≤ 76))
   s.eq "base64 lines decode back" (base64Decode (base64Lines big)).toList big.toList
+  for n in [0, 1, 2, 3, 56, 57, 58, 114, 1000] do
+    let b := ByteArray.mk ((List.range n).toArray.map (fun i => (i * 7 + 3).toUInt8))
+    let enc := base64Lines b
+    s.eq s!"base64 lines, {n} bytes: as one line" (enc.replace "\r\n" "") (Imap.base64Encode b)
+    s.check s!"base64 lines, {n} bytes: 76 a line" ((enc.splitOn "\r\n").dropLast.all (·.length == 76))
   -- A draft with Bcc and attachments, written and read back.
   let (inReplyTo, references) := replyThreading toAnswer
   let envelope : Envelope := {
@@ -716,12 +724,15 @@ def draftImapTests (s : Suite) : IO Unit := do
     let c ← Conn.open (.command #["nc", "127.0.0.1", toString port])
     c.login (.password "me@example.org" "x")
     c.append "Entwürfe" raw "\\Seen"
+    -- One the user's mail program marked deleted and has not expunged: never expunged by us.
+    c.append "Entwürfe" "Subject: mine\r\n\r\nx\r\n" "\\Seen \\Deleted"
     c.logout
-    s.eq "deleted" (← Connector.ImapSource.deleteDraft src "unused.sqlite" saved.messageId saved.folder) true
+    s.eq "deleted" (← Connector.ImapSource.deleteDraft src "unused.sqlite" saved.messageId saved.folder)
+      .removed
     let left ← folderContents port "Entwürfe"
-    s.eq "only the draft is gone" (left.map (·.flags)) #[#["\\Seen"]]
+    s.eq "only the draft is gone" (left.map (·.flags.qsort (· < ·))) #[#["\\Seen"], #["\\Deleted", "\\Seen"]]
     s.eq "deleted again: gone already"
-      (← Connector.ImapSource.deleteDraft src "unused.sqlite" saved.messageId saved.folder) false
+      (← Connector.ImapSource.deleteDraft src "unused.sqlite" saved.messageId saved.folder) .gone
   withFakeImap (port + 1) #["unflagged-drafts"] do
     let saved ← Connector.ImapSource.saveDraft (imapSource (port + 1)
       [("draftsFolder", "Brouillons")]) "unused.sqlite" { subject := "x" } #[] none
@@ -729,6 +740,22 @@ def draftImapTests (s : Suite) : IO Unit := do
     s.eq "stored there" (← folderContents (port + 1) "Brouillons").size 1
     let r ← (Connector.ImapSource.saveDraft (imapSource (port + 1)) "unused.sqlite" {} #[] none).toBaseIO
     s.check "no drafts folder at all: an error" (r matches .error _)
+  -- A server without UIDPLUS: its only EXPUNGE would take everything marked deleted with it.
+  withFakeImap (port + 3) #["no-uidplus"] do
+    let src := imapSource (port + 3)
+    let saved ← Connector.ImapSource.saveDraft src "unused.sqlite" { subject := "x" } #[] none
+    let c ← Conn.open (.command #["nc", "127.0.0.1", toString (port + 3)])
+    c.login (.password "me@example.org" "x")
+    c.append "Entwürfe" "Subject: mine\r\n\r\nx\r\n" "\\Seen \\Deleted"
+    c.logout
+    s.eq "no UIDPLUS: only marked deleted"
+      (← Connector.ImapSource.deleteDraft src "unused.sqlite" saved.messageId saved.folder) .marked
+    let left ← folderContents (port + 3) "Entwürfe"
+    s.eq "no UIDPLUS: nothing expunged" left.size 2
+    s.check "no UIDPLUS: the draft flagged \\Deleted"
+      (left.any fun f => f.flags.contains "\\Draft" && f.flags.contains "\\Deleted") s!"{left.map (·.flags)}"
+    s.check "no UIDPLUS: the user's own deleted message is still there"
+      (left.any fun f => !f.flags.contains "\\Draft" && f.flags.contains "\\Deleted") s!"{left.map (·.flags)}"
   -- Through the API, with tokens.
   IO.println "drafts API"
   withFakeImap (port + 2) #[] do
@@ -740,7 +767,8 @@ def draftImapTests (s : Suite) : IO Unit := do
     let src := imapSource (port + 2)
     let other : SourceConfig := { name := "gh", kind := "github", settings := Json.mkObj [] }
     let ctx : Server.AppContext := {
-      config := { dbPath, sources := #[src, other] }, db := ← Std.Mutex.new db
+      config := { dbPath, sources := #[src, other], maxAttachmentBytes := 8
+                  maxTotalAttachmentBytes := 12 }, db := ← Std.Mutex.new db
       onUnlock := pure (), loginLock := ← Std.Mutex.new (), pending := ← IO.mkRef #[] }
     let cctx : ConnectorCtx := { source := src, dbPath, db, normalize := Connector.ImapSource.normalize
                                  stop := ← IO.mkRef false }
@@ -753,6 +781,7 @@ def draftImapTests (s : Suite) : IO Unit := do
       discard <| Db.createToken db "t" (Crypto.sha256Hex t) scope
       return t
     let drafter ← token { drafts := true }
+    let drafter2 ← token { drafts := true }
     let sender ← token { send := true }
     let elsewhere ← token { drafts := true, sources := some #["gh"] }
     let body := (Json.mkObj [("in_reply_to", nid), ("body", "Gerne.\n"),
@@ -777,6 +806,17 @@ def draftImapTests (s : Suite) : IO Unit := do
     s.eq "a header in a content type is refused" (← apiRequest ctx drafter .post path
       "{\"attachments\":[{\"filename\":\"a\",\"contentType\":\"text/plain\\r\\nBcc: x@y.org\",\"content\":\"\"}]}").status
       .badRequest
+    let file (content : String) := Json.mkObj [("filename", "f"), ("content", content)]
+    let withFiles (fs : Array Json) := (Json.mkObj [("to", toJson #["a@b.org"]),
+      ("attachments", toJson fs)]).compress
+    let big ← apiRequest ctx drafter .post path (withFiles #[file "aGVsbG8gd29ybGQ="])
+    s.eq "a file over the limit: 413" big.status .payloadTooLarge
+    s.check "a file over the limit: says so"
+      ((((big.body.getObjValAs? String "error").toOption.getD "").splitOn "at most 8 bytes").length == 2)
+      big.body.compress
+    s.eq "files over the limit together: 413" (← apiRequest ctx drafter .post path
+      (withFiles #[file "aGVsbG8=", file "aGVsbG8=", file "aGVsbG8="])).status .payloadTooLarge
+    s.eq "the limits leave nothing stored" (← folderContents (port + 2) "Entwürfe").size 0
     let r ← apiRequest ctx drafter .post path body
     s.eq "created" r.status .created
     s.eq "subject from the original" (r.body.getObjValAs? String "subject").toOption
@@ -803,12 +843,17 @@ def draftImapTests (s : Suite) : IO Unit := do
     let l ← apiRequest ctx drafter .get path
     s.eq "listed, newest first" ((l.body.getArr?.toOption.getD #[]).map (·.getObjValAs? Int "id" |>.toOption))
       #[(r2.body.getObjValAs? Int "id").toOption, some id]
+    s.eq "another token sees none of them"
+      ((← apiRequest ctx drafter2 .get path).body.getArr?.toOption.map (·.size)) (some 0)
+    s.eq "another token cannot delete them"
+      (← apiRequest ctx drafter2 .delete (path ++ [toString id])).status .notFound
     s.eq "send-only token may not list drafts" (← apiRequest ctx sender .get path).status .forbidden
     s.eq "send-only token may not delete drafts"
       (← apiRequest ctx sender .delete (path ++ [toString id])).status .forbidden
     s.eq "unknown draft" (← apiRequest ctx drafter .delete (path ++ ["999"])).status .notFound
     let d ← apiRequest ctx drafter .delete (path ++ [toString id])
-    s.eq "deleted" (d.status, (d.body.getObjValAs? Bool "found").toOption) (.ok, some true)
+    s.eq "deleted" (d.status, (d.body.getObjValAs? Bool "found").toOption,
+      (d.body.getObjValAs? Bool "removed").toOption) (.ok, some true, some true)
     s.eq "one left on the server" (← folderContents (port + 2) "Entwürfe").size 1
     s.eq "one left listed" ((← apiRequest ctx drafter .get path).body.getArr?.toOption.map (·.size)) (some 1)
     s.eq "deleted once only" (← apiRequest ctx drafter .delete (path ++ [toString id])).status .notFound

@@ -95,6 +95,8 @@ inductive ApiError where
   | server (msg : String)
   /-- A server further on (an SMTP server) refused or failed. -/
   | badGateway (msg : String)
+  /-- More than angelia takes in one request, such as files over the attachment limits. -/
+  | tooLarge (msg : String)
   | locked
 
 def ApiError.toResponse : ApiError → ApiResponse
@@ -104,6 +106,7 @@ def ApiError.toResponse : ApiError → ApiResponse
   | .notFound m => { status := .notFound, body := Json.mkObj [("error", m)] }
   | .server m => { status := .internalServerError, body := Json.mkObj [("error", m)] }
   | .badGateway m => { status := .badGateway, body := Json.mkObj [("error", m)] }
+  | .tooLarge m => { status := .payloadTooLarge, body := Json.mkObj [("error", m)] }
   | .locked => { status := .serviceUnavailable
                  body := Json.mkObj [("error", "angelia was restarted: sign in to unlock it"),
                    ("locked", true)] }
@@ -634,14 +637,18 @@ be allowed one and not the other. Drafts have paths of their own, which nothing 
   With `in_reply_to` (a notification of the same source the token can see) the draft answers
   it: `In-Reply-To` and `References` from the original, and whatever the body leaves out from
   the prefilled reply -- recipients (`all` for everyone), `Re: <subject>`, and the original
-  quoted under the body unless `quote` is false. Answers `201` with the draft as listed.
+  quoted under the body unless `quote` is false. Answers `201` with the draft as listed. Files
+  over `maxAttachmentBytes` each, or `maxTotalAttachmentBytes` together, are a `413`.
 * `GET /api/sources/<name>/drafts`: the drafts stored so, newest first: `id`, `source`,
   `createdAt`, `messageId`, `folder`, `to`, `cc`, `bcc`, `subject`, `inReplyTo`, `attachments`
   (file names).
 * `DELETE /api/sources/<name>/drafts/<id>`: deletes one of those -- only those: it is found in
   the folder by its `Message-ID` and the `\Draft` flag. `found` says whether it was still there
-  (it may have been sent or deleted in a mail program meanwhile); either way it is no longer
-  listed.
+  (it may have been sent or deleted in a mail program meanwhile), `removed` whether it is gone
+  now: a server without UIDPLUS gets it only marked `\Deleted` (`markedDeleted`). Either way it
+  is no longer listed.
+
+A token lists and deletes only the drafts it stored; a session all of them.
 
 A token needs `drafts` in its scope, and the source in it; `send` neither gives nor needs it.
 Which sources can keep drafts is the kind's to say (`Connector.Kind.canDraft`; every IMAP
@@ -658,28 +665,56 @@ def draftingSource (ctx : AppContext) (scope : Scope) (name : String) :
   if !kind.canDraft source then fail (.badRequest s!"source '{name}' cannot keep drafts")
   pure (source, kind)
 
-/-- Whether text is base64 as RFC 4648 writes it, line breaks allowed: decoding skips anything
-    else, which would silently turn a mistake into a different file. -/
-def isBase64 (s : String) : Bool :=
-  let cs := s.toList.filter (fun c => !c.isWhitespace)
-  let body := cs.reverse.dropWhile (· == '=') |>.reverse
-  cs.length % 4 == 0 && cs.length - body.length ≤ 2 &&
-    body.all fun c => c.isAlphanum || c == '+' || c == '/'
+/-- The size of what base64 text decodes to, if it is base64 as RFC 4648 writes it, line breaks
+    allowed: decoding skips anything else, which would silently turn a mistake into a different
+    file. A fold over the text, which keeps nothing per character: it can be megabytes. -/
+def base64Size? (s : String) : Option Nat :=
+  -- Characters (padding included), padding so far, whether it is base64 so far.
+  let (count, pad, ok) := s.foldl (fun (st : Nat × Nat × Bool) c =>
+    let (count, pad, ok) := st
+    if !ok || c.isWhitespace then st
+    else if c == '=' then (count + 1, pad + 1, pad < 2)
+    else if pad == 0 && (c.isAlphanum || c == '+' || c == '/') then (count + 1, pad, true)
+    else (count, pad, false)) (0, 0, true)
+  if ok && count % 4 == 0 then some (count / 4 * 3 - pad) else none
 
-/-- An attachment from a request: `{"filename", "contentType", "content": <base64>}`. -/
-def attachmentFrom (j : Json) : ApiM Mail.OutgoingAttachment := do
-  let filename : String ← field j "filename"
-  if filename.trimAscii.isEmpty then fail (.badRequest "an attachment needs a 'filename'")
-  let contentType : String := ((← field? j "contentType").getD "application/octet-stream").toLower
-  if !Mail.validContentType contentType then
-    fail (.badRequest s!"not a content type: {contentType}")
-  let content : String ← field j "content"
-  if !isBase64 content then fail (.badRequest s!"'{filename}': 'content' is not base64")
-  pure { filename, contentType, data := Mail.base64Decode content }
+def isBase64 (s : String) : Bool := (base64Size? s).isSome
+
+def formatBytes (n : Nat) : String :=
+  if n ≥ 1024 * 1024 && n % (1024 * 1024) == 0 then s!"{n / (1024 * 1024)} MiB"
+  else if n ≥ 1024 && n % 1024 == 0 then s!"{n / 1024} KiB"
+  else s!"{n} bytes"
+
+/-- The attachments of a request: `[{"filename", "contentType", "content": <base64>}]`, each
+    checked -- its size from the base64 text, before anything is decoded -- against the
+    configured limits: one file at most `maxAttachmentBytes`, all of them together at most
+    `maxTotalAttachmentBytes`. -/
+def attachmentsFrom (config : Config) (files : Array Json) :
+    ApiM (Array Mail.OutgoingAttachment) := do
+  let mut out := #[]
+  let mut total := 0
+  for j in files do
+    let filename : String ← field j "filename"
+    if filename.trimAscii.isEmpty then fail (.badRequest "an attachment needs a 'filename'")
+    let contentType : String := ((← field? j "contentType").getD "application/octet-stream").toLower
+    if !Mail.validContentType contentType then
+      fail (.badRequest s!"not a content type: {contentType}")
+    let content : String ← field j "content"
+    let some size := base64Size? content
+      | fail (.badRequest s!"'{filename}': 'content' is not base64")
+    if size > config.maxAttachmentBytes then
+      fail (.tooLarge s!"'{filename}' is {size} bytes; a file may be at most \
+        {formatBytes config.maxAttachmentBytes}")
+    total := total + size
+    if total > config.maxTotalAttachmentBytes then
+      fail (.tooLarge s!"the attachments come to more than \
+        {formatBytes config.maxTotalAttachmentBytes}, the most a draft may carry")
+    out := out.push { filename, contentType, data := Mail.base64Decode content }
+  pure out
 
 /-- `POST /api/sources/<name>/drafts`: store a draft in the source, never send it. -/
-def createDraft (ctx : AppContext) (scope : Scope) (name : String) (r : Req) :
-    ApiM ApiResponse := do
+def createDraft (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (name : String)
+    (r : Req) : ApiM ApiResponse := do
   let (source, kind) ← draftingSource ctx scope name
   let j ← parseJson r.body
   let inReplyTo : Option Int ← match ← field? j "in_reply_to" with
@@ -707,7 +742,7 @@ def createDraft (ctx : AppContext) (scope : Scope) (name : String) (r : Req) :
     body }
   checkHeaderFields d
   if let .error e := kind.checkDraft d then fail (.badRequest e)
-  let attachments ← ((← field? j "attachments") : Option (Array Json)).getD #[] |>.mapM attachmentFrom
+  let attachments ← attachmentsFrom ctx.config (((← field? j "attachments") : Option (Array Json)).getD #[])
   -- Not under the database lock: talking to a mail server takes seconds.
   let saved ← match ← liftIO ((kind.saveDraft source ctx.config.dbPath d attachments original).toBaseIO) with
     | .ok saved => pure saved
@@ -715,21 +750,29 @@ def createDraft (ctx : AppContext) (scope : Scope) (name : String) (r : Req) :
   let content := (toJson saved).mergeObj (Json.mkObj [
     ("to", toJson d.to), ("cc", toJson d.cc), ("bcc", toJson d.bcc), ("subject", d.subject),
     ("inReplyTo", toJson inReplyTo), ("attachments", toJson (attachments.map (·.filename)))])
-  let stored ← ctx.dbM (Db.addDraft · name content)
+  let tokenId := match owner with
+    | .token t => some t
+    | .anyone => none
+  let stored ← ctx.dbM (Db.addDraft · name tokenId content)
   pure { status := .created, body := toJson stored }
 
 /-- `DELETE /api/sources/<name>/drafts/<id>`: delete a draft stored through the API, in the
     source and from the list. -/
-def deleteDraft (ctx : AppContext) (scope : Scope) (name : String) (id : Int) :
-    ApiM ApiResponse := do
+def deleteDraft (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (name : String)
+    (id : Int) : ApiM ApiResponse := do
   let (source, kind) ← draftingSource ctx scope name
-  let some stored ← ctx.dbM (Db.getDraft · name id) | fail (.notFound "no such draft")
+  let some stored ← ctx.dbM (Db.getDraft · name id owner) | fail (.notFound "no such draft")
   let some saved := stored.saved | fail (.server "the stored draft is unreadable")
-  let found ← match ← liftIO ((kind.deleteDraft source ctx.config.dbPath saved).toBaseIO) with
-    | .ok found => pure found
+  let result ← match ← liftIO ((kind.deleteDraft source ctx.config.dbPath saved).toBaseIO) with
+    | .ok result => pure result
     | .error e => fail (.badGateway s!"draft not deleted: {e}")
   discard <| ctx.dbM (Db.deleteDraft · name id)
-  ok (Json.mkObj [("deleted", true), ("found", found)])
+  ok <| Json.mkObj <| [("deleted", (true : Json)), ("found", toJson (result != .gone)),
+    ("removed", toJson (result == .removed))] ++
+    if result == .marked then [("markedDeleted", (true : Json)), ("note", toJson
+      "the server cannot remove one message alone (no UIDPLUS), so the draft is only flagged \
+       \\Deleted; your mail program removes it when it next expunges the folder")]
+    else []
 
 /-- The first path segments of the routes only a logged-in session may use. -/
 def sessionOnly : List String := ["second-factors", "tokens", "labels", "rules", "views"]
@@ -757,6 +800,10 @@ def dispatch (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
     if scope.send then pure () else fail (.forbidden "this token may not send messages")
   let requireDrafts : ApiM Unit :=
     if scope.drafts then pure () else fail (.forbidden "this token may not keep drafts")
+  -- A token sees the drafts it stored, and no other's; a session sees them all.
+  let draftOwner : Db.DraftOwner := match principal with
+    | .session => .anyone
+    | .token id _ => .token id
   match r.method, r.segments with
   | .get, ["me"] => ok principal.toJson
   | .get, ["notifications"] => listNotifications ctx scope r
@@ -770,13 +817,13 @@ def dispatch (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
     ok (toJson (← replyDraft ctx scope (← parseId id) all))
   | .post, ["notifications", id, "reply"] => requireSend; reply ctx scope (← parseId id) r
   | .post, ["sources", name, "messages"] => requireSend; compose ctx scope name r
-  | .post, ["sources", name, "drafts"] => requireDrafts; createDraft ctx scope name r
+  | .post, ["sources", name, "drafts"] => requireDrafts; createDraft ctx scope draftOwner name r
   | .get, ["sources", name, "drafts"] =>
     requireDrafts
     discard <| draftingSource ctx scope name
-    ok (toJson (← ctx.dbM (Db.listDrafts · name)))
+    ok (toJson (← ctx.dbM (Db.listDrafts · name draftOwner)))
   | .delete, ["sources", name, "drafts", id] =>
-    requireDrafts; deleteDraft ctx scope name (← parseId id)
+    requireDrafts; deleteDraft ctx scope draftOwner name (← parseId id)
   | .put, ["notifications", id, "labels", label] =>
     requireWrite; setLabel ctx scope (← parseId id) (← parseId label) true
   | .delete, ["notifications", id, "labels", label] =>

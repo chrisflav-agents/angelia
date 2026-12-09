@@ -63,7 +63,11 @@ it would be sent, `Bcc` included, and stored with `APPEND` in the drafts folder,
 (and `\Seen`), for a mail program to finish and send. Nothing is sent. The drafts folder is the
 mailbox the server flags `\Drafts` (RFC 6154); for a server that flags none, `draftsFolder` names
 it (default: a mailbox called `Drafts`). `deleteDraft` removes one again, found by its
-`Message-ID` among the messages flagged `\Draft`, so it never touches anything else.
+`Message-ID` among the messages flagged `\Draft`, so it never touches anything else: it flags it
+`\Deleted` and expunges just it with `UID EXPUNGE`. A server without UIDPLUS (RFC 4315) has only
+`EXPUNGE`, which would also remove whatever else the user's mail program had flagged `\Deleted`
+and kept there; on such a server the draft is only flagged, and the user's mail program removes it
+when it next expunges the folder.
 -/
 
 open Lean Angelia.Imap
@@ -542,7 +546,8 @@ def send (source : SourceConfig) (dbPath : System.FilePath) (d : Draft) (origina
              ("outgoing", true), ("truncated", false), ("raw", message)] }
 
 /-- A draft a mail account can send: every recipient an address (or a list of them), and every
-    part of a list one. -/
+    part of a list one -- for sending as for drafts, so a mistyped part is refused rather than
+    dropped. -/
 def checkDraft (d : Draft) : Except String Unit := do
   for a in d.to ++ d.cc ++ d.bcc do
     if (← Mail.checkAddressList a).isEmpty then throw s!"not an address: {a}"
@@ -584,10 +589,10 @@ def saveDraft (source : SourceConfig) (dbPath : System.FilePath) (d : Draft)
     throw e
 
 /-- Delete a draft this API stored (`saveDraft`): the messages in `folder` flagged `\Draft` with
-    this `Message-ID`, and nothing else. Returns whether there was one; a draft already sent or
-    deleted elsewhere is simply gone. -/
+    this `Message-ID`, and nothing else. A draft already sent or deleted elsewhere is simply
+    `gone`; on a server without UIDPLUS it is only `marked` (see `Conn.deleteUids`). -/
 def deleteDraft (source : SourceConfig) (dbPath : System.FilePath) (messageId folder : String) :
-    IO Bool := do
+    IO DraftDeletion := do
   let s ← Settings.load source.name dbPath source.settings (checkCredentials := false)
   let id ← match quote s!"<{messageId}>" with
     | .ok q => pure q
@@ -601,9 +606,9 @@ def deleteDraft (source : SourceConfig) (dbPath : System.FilePath) (messageId fo
       let some f ← draftsFolderOf s c | throw e
       discard <| c.select f
     let uids ← c.searchUids s!"DRAFT HEADER Message-ID {id}"
-    c.deleteUids uids
+    let expunged ← c.deleteUids uids
     c.logout
-    return !uids.isEmpty
+    return if uids.isEmpty then .gone else if expunged then .removed else .marked
   catch e =>
     c.close
     throw e

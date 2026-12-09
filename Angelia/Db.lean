@@ -162,10 +162,12 @@ def schemaSql : String := "
 
   -- Drafts stored in a source through the API (`/api/sources/<name>/drafts`): what it lists, and
   -- the only drafts it deletes. Sealed: the Message-ID and folder they are found by, and what
-  -- was written (recipients, subject, the notification answered).
+  -- was written (recipients, subject, the notification answered). `token_id` is the API token
+  -- that stored one (NULL: a logged-in session); a token lists and deletes only its own.
   CREATE TABLE IF NOT EXISTS api_draft (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     source TEXT NOT NULL,
+    token_id INTEGER,
     created_at INTEGER NOT NULL,
     content BLOB NOT NULL
   );
@@ -863,6 +865,8 @@ private def draftAad (source : String) (id : Int) : String := s!"draft\x00{sourc
 structure ApiDraft where
   id : Int
   source : String
+  /-- The API token that stored it; `none` for a logged-in session. -/
+  tokenId : Option Int
   createdAt : Int
   /-- `messageId` and `folder` (a `SavedDraft`), and what was written. -/
   content : Json
@@ -873,32 +877,49 @@ instance : ToJson ApiDraft where
   toJson d := (d.content.setObjVal! "id" d.id).setObjVal! "source" d.source
     |>.setObjVal! "createdAt" d.createdAt
 
-/-- Remember a draft stored in a source through the API; `content` carries at least the
-    `SavedDraft` fields. Returns its id. -/
-def addDraft (db : Conn) (source : String) (content : Json) : IO ApiDraft := do
+/-- Remember a draft stored in a source through the API, by the token `tokenId` (`none`: a
+    session); `content` carries at least the `SavedDraft` fields. Returns its id. -/
+def addDraft (db : Conn) (source : String) (tokenId : Option Int) (content : Json) :
+    IO ApiDraft := do
   let now ← nowSeconds
   let k ← Vault.keys
   withTransaction db do
-    let rows ← (← db query!"INSERT INTO api_draft (source, created_at, content)
-      VALUES ({source}, {i64 now}, {ByteArray.empty}) RETURNING id" as Int64).toArray
+    let rows ← (← db query!"INSERT INTO api_draft (source, token_id, created_at, content)
+      VALUES ({source}, {tokenId.map i64}, {i64 now}, {ByteArray.empty}) RETURNING id"
+      as Int64).toArray
     let id := rows[0]!.toInt
     let sealed ← Vault.seal k (draftAad source id) content.compress
     db exec!"UPDATE api_draft SET content = {sealed} WHERE id = {i64 id}"
-    return { id, source, createdAt := now, content }
+    return { id, source, tokenId, createdAt := now, content }
 
-/-- The drafts stored through the API in `source`, newest first. -/
-def listDrafts (db : Conn) (source : String) : IO (Array ApiDraft) := do
-  let rows ← (← db query!"SELECT id, created_at, content FROM api_draft WHERE source = {source}
-    ORDER BY id DESC" as (Int64 × Int64 × ByteArray)).toArray
+/-- Who may see a draft stored through the API: a session every one, a token its own. -/
+inductive DraftOwner where
+  | anyone
+  | token (id : Int)
+
+def DraftOwner.allows : DraftOwner → ApiDraft → Bool
+  | .anyone, _ => true
+  | .token t, d => d.tokenId == some t
+
+/-- The drafts stored through the API in `source` that `owner` may see, newest first. -/
+def listDrafts (db : Conn) (source : String) (owner : DraftOwner := .anyone) :
+    IO (Array ApiDraft) := do
+  let rows ← (← db query!"SELECT id, token_id, created_at, content FROM api_draft
+    WHERE source = {source} ORDER BY id DESC"
+    as (Int64 × Option Int64 × Int64 × ByteArray)).toArray
   let k ← Vault.keys
-  rows.mapM fun (id, createdAt, sealed) => do
-    let text ← Vault.open k (draftAad source id.toInt) sealed
-    return { id := id.toInt, source, createdAt := createdAt.toInt
-             content := (Json.parse text).toOption.getD (Json.mkObj []) }
+  let rows := rows.filterMap fun (id, tokenId, createdAt, sealed) =>
+    let d : ApiDraft := { id := id.toInt, source, tokenId := tokenId.map (·.toInt)
+                          createdAt := createdAt.toInt, content := .null }
+    if owner.allows d then some (d, sealed) else none
+  rows.mapM fun (d, sealed) => do
+    let text ← Vault.open k (draftAad source d.id) sealed
+    return { d with content := (Json.parse text).toOption.getD (Json.mkObj []) }
 
-/-- One draft stored through the API in `source`, by id. -/
-def getDraft (db : Conn) (source : String) (id : Int) : IO (Option ApiDraft) := do
-  return (← listDrafts db source).find? (·.id == id)
+/-- One draft stored through the API in `source` that `owner` may see, by id. -/
+def getDraft (db : Conn) (source : String) (id : Int) (owner : DraftOwner := .anyone) :
+    IO (Option ApiDraft) := do
+  return (← listDrafts db source owner).find? (·.id == id)
 
 def deleteDraft (db : Conn) (source : String) (id : Int) : IO Bool := do
   let rows ← (← db query!"DELETE FROM api_draft WHERE source = {source} AND id = {i64 id}

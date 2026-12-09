@@ -45,8 +45,8 @@ structure Kind where
   /-- Whether a source of this kind, as configured, can keep drafts (`saveDraft`). -/
   canDraft : SourceConfig → Bool := fun _ => false
   saveDraft : DraftSaver := fun s _ _ _ _ => throw (IO.userError s!"source '{s.name}' cannot keep drafts")
-  /-- Delete a draft `saveDraft` stored, by what it returned; whether it was still there. -/
-  deleteDraft : SourceConfig → System.FilePath → SavedDraft → IO Bool :=
+  /-- Delete a draft `saveDraft` stored, by what it returned. -/
+  deleteDraft : SourceConfig → System.FilePath → SavedDraft → IO DraftDeletion :=
     fun s _ _ => throw (IO.userError s!"source '{s.name}' cannot keep drafts")
   /-- The prefilled reply to a notification, from its raw payload (`true`: to everyone it went
       to); `none` where it has none. -/

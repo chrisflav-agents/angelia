@@ -6,10 +6,11 @@ running: a client in IDLE gets ``* n EXISTS`` within a fraction of a second. A s
 ``Sent``, flagged ``\\Sent``, starts empty and takes what is APPENDed to it, with its flags; so
 does a drafts folder, ``Entwürfe`` flagged ``\\Drafts`` -- or, given ``unflagged-drafts``, a
 ``Brouillons`` that is not flagged. ``UID SEARCH`` takes ``DRAFT`` and ``HEADER <name> <value>``,
-and ``UID EXPUNGE`` / ``EXPUNGE`` remove what is flagged ``\\Deleted``. Plain TCP; point the
-connector at it with ``"transport": ["nc", "127.0.0.1", "<port>"]``.
+and ``UID EXPUNGE`` / ``EXPUNGE`` remove what is flagged ``\\Deleted``; given ``no-uidplus``, the
+server does not announce UIDPLUS and refuses ``UID EXPUNGE``, as servers without it do. Plain TCP;
+point the connector at it with ``"transport": ["nc", "127.0.0.1", "<port>"]``.
 
-    fake_imap.py MAILDIR [PORT] [unflagged-drafts]
+    fake_imap.py MAILDIR [PORT] [unflagged-drafts] [no-uidplus]
 
 Accepts any credentials. Implements only what the connector sends.
 """
@@ -32,6 +33,8 @@ if "unflagged-drafts" in sys.argv[3:]:
     folders["Brouillons"] = (91, "", [])
 else:
     folders["Entw&APw-rfe"] = (90, " \\Drafts", [])  # "Entwürfe", modified UTF-7 on the wire
+UIDPLUS = "no-uidplus" not in sys.argv[3:]
+CAPS = b"IMAP4rev1 IDLE" + (b" UIDPLUS" if UIDPLUS else b"") + b" AUTH=PLAIN"
 seen_files = set()
 idlers = {}  # handler -> folder it is idling on
 
@@ -87,7 +90,7 @@ class Handler(socketserver.StreamRequestHandler):
 
     def handle(self):
         selected = "INBOX"
-        self.send(b"* OK [CAPABILITY IMAP4rev1 IDLE UIDPLUS AUTH=PLAIN] fake ready\r\n")
+        self.send(b"* OK [CAPABILITY " + CAPS + b"] fake ready\r\n")
         while True:
             line = self.rfile.readline()
             if not line:
@@ -100,7 +103,7 @@ class Handler(socketserver.StreamRequestHandler):
                 sub, _, args = args.partition(" ")
                 cmd = "UID " + sub.upper()
             if cmd == "CAPABILITY":
-                self.send(b"* CAPABILITY IMAP4rev1 IDLE UIDPLUS AUTH=PLAIN\r\n")
+                self.send(b"* CAPABILITY " + CAPS + b"\r\n")
             elif cmd == "AUTHENTICATE":
                 self.send(b"+ \r\n")
                 creds = base64.b64decode(self.rfile.readline().strip()).split(b"\0")
@@ -147,6 +150,9 @@ class Handler(socketserver.StreamRequestHandler):
                     found.append(str(uid))
                 self.send(("* SEARCH" + "".join(" " + u for u in found) + "\r\n").encode())
                 print(selected, "SEARCH", args, found, file=sys.stderr, flush=True)
+            elif cmd == "UID EXPUNGE" and not UIDPLUS:
+                self.send(f"{tag} BAD unknown command\r\n".encode())
+                continue
             elif cmd in ("EXPUNGE", "UID EXPUNGE"):
                 with lock:
                     msgs = folders[selected][2]

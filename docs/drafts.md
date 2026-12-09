@@ -23,6 +23,10 @@ limited to some). `send` neither gives it nor needs it: a token with only `draft
 and one with only `send` cannot keep drafts. A logged-in session may do both. Without it the
 endpoints answer `403`; a source outside the token's scope is `404`, as for everything else.
 
+A token lists and deletes only the drafts it stored itself; another token's are `404` to it, as
+if they did not exist, so one client cannot delete what another prepared. A logged-in session
+sees and deletes them all, also those of a token since deleted.
+
 `GET /api/sources` says which sources can keep drafts (`canDraft`): every IMAP source, with or
 without `smtp` settings.
 
@@ -56,7 +60,12 @@ without `smtp` settings.
 - Every address must be one (`local@domain`, or `Name <local@domain>`); one entry may hold a
   comma-separated list, and every part of it must be an address. Anything else is a `400`.
 - `attachments`: `content` is base64 (line breaks allowed), `contentType` a bare
-  `type/subtype` (default `application/octet-stream`).
+  `type/subtype` (default `application/octet-stream`). One file may be at most
+  `maxAttachmentBytes` (decoded; default 10 MiB) and all of them together at most
+  `maxTotalAttachmentBytes` (default 10 MiB), both top-level settings of the configuration;
+  over either, the answer is `413` saying which, and nothing is stored. The size is read off the
+  base64 text before anything is decoded. A request is capped at 16 MiB besides, which base64
+  makes about 12 MiB of files.
 
 The message is written as it would be sent: header text in RFC 2047 encoded words, the body as
 UTF-8 in quoted-printable, file names per RFC 2231, attachments in base64 in a
@@ -77,9 +86,12 @@ server's words.
 
 `DELETE /api/sources/<name>/drafts/<id>` deletes one of them: in the folder, the messages flagged
 `\Draft` with its `Message-ID` -- and nothing else, so a draft a person wrote, or a message that
-merely shares the id, is never touched. It answers `{"deleted": true, "found": bool}`; `found`
-is false when the draft was gone already (sent or deleted in a mail program), and either way it
-is no longer listed. Drafts not created through the API are neither listed nor deletable here.
+merely shares the id, is never touched. It answers
+`{"deleted": true, "found": bool, "removed": bool}`; `found` is false when the draft was gone
+already (sent or deleted in a mail program), `removed` whether it is gone from the server now.
+On a server that cannot remove a single message (below) it is only marked for deletion: the
+answer then has `"removed": false, "markedDeleted": true` and a `note`. Either way it is no
+longer listed. Drafts not created through the API are neither listed nor deletable here.
 
 What is listed is kept in the database, encrypted like everything else there.
 
@@ -89,9 +101,21 @@ The mailbox the server flags `\Drafts` (RFC 6154 SPECIAL-USE). For a server that
 the source's `draftsFolder` setting names it (default: a mailbox called `Drafts`); with neither,
 storing a draft fails with `502`. The draft is appended with the flags `\Draft \Seen`.
 
-Deleting expunges just that message with `UID EXPUNGE` where the server has UIDPLUS (RFC 4315);
-a server without it gets a plain `EXPUNGE`, which also removes anything else already flagged
-`\Deleted` in the drafts folder, as a mail program leaving the folder would.
+Deleting flags the draft `\Deleted` and expunges just it with `UID EXPUNGE`, where the server
+has UIDPLUS (RFC 4315). A server without UIDPLUS has only a plain `EXPUNGE`, which removes
+everything flagged `\Deleted` in the folder -- also messages the user's own mail program marked
+deleted and kept (Thunderbird's "mark as deleted", for one). So there angelia never expunges: the
+draft is only flagged `\Deleted`, hidden or struck through in most mail programs, and goes when
+the user's mail program next expunges (compacts) the folder.
+
+## Addresses, for sending too
+
+The stricter check of addresses above (every comma-separated part of a field must be an
+address, `local@domain` with a sensible local part and domain) is also what an IMAP source now
+applies when *sending* (`POST /api/sources/<name>/messages`, `POST /api/notifications/<id>/reply`).
+Before, a part that was not an address was dropped silently and the message went to the rest;
+now the request is refused with `400` (`not an address: …`), so nothing typed goes missing.
+Quoted local parts (`"a b"@example.org`) are refused too.
 
 ## Allowing drafts but not sending, in kleis
 
