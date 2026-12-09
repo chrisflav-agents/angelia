@@ -360,6 +360,16 @@ def logout (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
 
 /-! ## Handlers -/
 
+/-- A time in a query: Unix seconds, a day (`2026-12-05`, its start in UTC), or an ISO 8601
+    timestamp (`2026-12-05T08:00:00+01:00`). -/
+def parseTime (s : String) : Option Int :=
+  s.toInt? <|> parseIso8601 s <|> parseIso8601 (s ++ "T00:00:00Z")
+
+/-- `GET /api/notifications`: a page of notifications, newest first, and the cursor of the next
+    one (`next`, passed back as `before`). Filters, all optional and combinable: `state`,
+    `source`, `kind`, `label`, `thread`, `since` and `until` (see `parseTime`; `until` is
+    exclusive), `author` and `q` (a text search, see `Angelia.Search` for the syntax; a query it
+    cannot read is a 400). Also `sort`, `limit` (at most 500) and `preview`. -/
 def listNotifications (ctx : AppContext) (scope : Scope) (r : Req) : ApiM ApiResponse := do
   let num (k : String) : ApiM (Option Int) := match r.query k with
     | some v => if v.isEmpty then pure none else some <$> parseId v
@@ -374,8 +384,20 @@ def listNotifications (ctx : AppContext) (scope : Scope) (r : Req) : ApiM ApiRes
   let sort := (nonEmpty "sort").getD "newest"
   if !["newest", "oldest", "arrived"].contains sort then
     fail (.badRequest "'sort' is one of newest, oldest, arrived")
+  let search (k : String) : ApiM (Option Search.Query) := match nonEmpty k with
+    | none => pure none
+    | some v => match Search.parse v with
+      | .ok q => pure (some q)
+      | .error e => fail (.badRequest s!"'{k}': {e}")
+  let time (k : String) : ApiM (Option Int) := match nonEmpty k with
+    | none => pure none
+    | some v => match parseTime v with
+      | some t => pure (some t)
+      | none => fail (.badRequest s!"'{k}' is Unix seconds, a date or an ISO 8601 time")
   let f : Db.Filter := {
-    q := nonEmpty "q", source := nonEmpty "source", thread := nonEmpty "thread"
+    q := ← search "q", author := ← search "author", kind := nonEmpty "kind"
+    since := ← time "since", «until» := ← time "until"
+    source := nonEmpty "source", thread := nonEmpty "thread"
     label := ← num "label", before, sort
     state := (nonEmpty "state").getD "inbox"
     limit := ((← num "limit").map Int.toNat).getD 100

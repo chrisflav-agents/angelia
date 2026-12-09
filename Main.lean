@@ -65,6 +65,18 @@ def startSources (config : Config) : IO Unit := do
       catch e =>
         log "main" s!"re-deriving failed, trying again in a minute: {e}"
         IO.sleep 60000
+  -- Also in the background, and as long: everything stored before the search index needs its
+  -- content decrypted to be indexed. Searches check what is not yet indexed on its text.
+  discard <| IO.asTask (prio := .dedicated) do
+    let mut done := false
+    while !done do
+      try
+        let n ← Db.indexPending (← Db.connect config.dbPath)
+        if n > 0 then log "main" s!"indexed {n} notification(s) for search"
+        done := true
+      catch e =>
+        log "main" s!"indexing for search failed, trying again in a minute: {e}"
+        IO.sleep 60000
   let stop ← IO.mkRef false
   for source in config.sources do
     if !source.enabled then continue

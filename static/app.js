@@ -174,12 +174,19 @@ function query(extra) {
   p.set("state", f.state);
   if (f.source) p.set("source", f.source);
   if (f.label) p.set("label", f.label);
-  if (f.q) p.set("q", f.q);
+  if (f.q) p.set("q", asYouType(f.q));
   if (f.thread) p.set("thread", f.thread);
   // A thread reads top to bottom.
   p.set("sort", f.thread ? "oldest" : state.sort);
   for (const [k, v] of Object.entries(extra || {})) p.set(k, v);
   return p.toString();
+}
+
+/** A search as it is being typed: its last word, if it is a plain word of three letters or more,
+  as a prefix (`bootc` finds `bootcamp`). The API matches whole words otherwise. */
+function asYouType(q) {
+  const m = q.match(/(^|\s)([^\s"*-][^\s"*]*)$/);
+  return m && /^[\p{L}\p{N}]{3,}$/u.test(m[2]) ? q + "*" : q;
 }
 
 /** Load the list: previews, a page at a time. A list shown before shows again at once, from
@@ -1246,7 +1253,12 @@ $("search").addEventListener("input", (e) => {
   searchTimer = setTimeout(() => {
     state.filter.q = e.target.value.trim();
     showList();
-    loadList(false);
+    e.target.setCustomValidity("");
+    // A search the API cannot read (`-word` alone, `bo*`) says why.
+    loadList(false).catch((err) => {
+      e.target.setCustomValidity(err.message);
+      e.target.reportValidity();
+    });
   }, 250);
 });
 

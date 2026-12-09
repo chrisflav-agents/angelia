@@ -113,6 +113,7 @@ def ingest (c : ConnectorCtx) (events : Array RawEvent) : IO Nat := do
     let mut fresh := 0
     let mut ids := #[]
     let mut ruleRead := #[]
+    let mut index := #[]
     for ev in known do Db.insertRefs c.db c.name ev.externalId ev.refs
     for (ev, raw, derived) in prepared do
       Db.insertRefs c.db c.name ev.externalId ev.refs
@@ -122,9 +123,12 @@ def ingest (c : ConnectorCtx) (events : Array RawEvent) : IO Nat := do
       | .error e => c.log s!"cannot normalise {ev.externalId}: {e}"
       | .ok (n, o, pn) =>
         let id ← Db.upsertPrepared c.db rawId c.name pn now (n.read || o.markRead) o.archive
+          (index := false)
+        index := index.push (id, pn.terms)
         Db.applyOutcomeLabels c.db id o
         ids := ids.push id
         if o.markRead && !n.read then ruleRead := ruleRead.push id
+    Db.writeIndex c.db index
     return (fresh, ids, ruleRead)
   if fresh > 0 then
     Db.countEvents c.db c.name fresh
@@ -194,8 +198,11 @@ def replay (db : Db.Conn) (normalizerFor : String → Option Normalizer) (source
         log "replay" s!"{src}/{externalId}: {e}"
         failed := failed + 1
     Db.withTransaction db do
+      let mut index := #[]
       for (rawId, src, receivedAt, read, pn) in prepared do
-        discard <| Db.upsertPrepared db rawId src pn receivedAt read false
+        let id ← Db.upsertPrepared db rawId src pn receivedAt read false (index := false)
+        index := index.push (id, pn.terms)
+      Db.writeIndex db index
     ok := ok + prepared.size
     let some last := page.back? | break
     after := last
