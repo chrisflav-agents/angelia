@@ -3,10 +3,15 @@
 
 Serves the ``*.eml`` files in a directory as INBOX, in name order, and notices new files while
 running: a client in IDLE gets ``* n EXISTS`` within a fraction of a second. A second folder,
-``Sent``, flagged ``\\Sent``, starts empty and takes what is APPENDed to it. Plain TCP; point the
-connector at it with ``"transport": ["nc", "127.0.0.1", "<port>"]``.
+``Sent``, flagged ``\\Sent``, takes what is APPENDed to it, and serves the ``*.sent.eml`` files
+of the directory. Plain TCP; point the connector at it with
+``"transport": ["nc", "127.0.0.1", "<port>"]``.
 
-    fake_imap.py MAILDIR [PORT]
+    fake_imap.py MAILDIR [PORT] [SENT]
+
+``SENT`` says what the sent folder is like: ``flagged`` (the default), ``unflagged`` (called
+``Sent Items``, without ``\\Sent``), ``refused`` (flagged, but it cannot be opened, as in some
+Microsoft 365 tenants), or ``none``.
 
 Accepts any credentials. Implements only what the connector sends.
 """
@@ -21,10 +26,14 @@ import time
 
 MAILDIR = sys.argv[1]
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 11143
+SENT = sys.argv[3] if len(sys.argv) > 3 else "flagged"
+SENT_NAME = "Sent Items" if SENT == "unflagged" else "Sent"
 
 lock = threading.Lock()
 # Folder name -> (UIDVALIDITY, attributes, [(uid, bytes)]).
-folders = {"INBOX": (1234, "", []), "Sent": (5678, " \\Sent", [])}  # messages: [uid, bytes, flags]
+folders = {"INBOX": (1234, "", [])}  # messages: [uid, bytes, flags]
+if SENT != "none":
+    folders[SENT_NAME] = (5678, "" if SENT == "unflagged" else " \\Sent", [])
 seen_files = set()
 idlers = {}  # handler -> folder it is idling on
 
@@ -44,7 +53,12 @@ def scan():
         if name.endswith(".eml") and name not in seen_files:
             seen_files.add(name)
             with open(os.path.join(MAILDIR, name), "rb") as f:
-                add("INBOX", f.read().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+                data = f.read().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+            if name.endswith(".sent.eml"):
+                if SENT_NAME in folders:
+                    add(SENT_NAME, data)
+            else:
+                add("INBOX", data)
 
 
 def watcher():
@@ -103,7 +117,7 @@ class Handler(socketserver.StreamRequestHandler):
                     self.send(f'* LIST (\\HasNoChildren{attrs}) "/" "{name}"\r\n'.encode())
             elif cmd in ("EXAMINE", "SELECT"):
                 selected = mailbox(args)
-                if selected not in folders:
+                if selected not in folders or (SENT == "refused" and selected == SENT_NAME):
                     self.send(f"{tag} NO no such mailbox\r\n".encode())
                     continue
                 with lock:

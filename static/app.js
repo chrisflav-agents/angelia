@@ -176,6 +176,8 @@ function query(extra) {
   if (f.label) p.set("label", f.label);
   if (f.q) p.set("q", f.q);
   if (f.thread) p.set("thread", f.thread);
+  // Sent mail where the state includes it (everything, a thread); the API leaves it out unless asked.
+  p.set("direction", "all");
   // A thread reads top to bottom.
   p.set("sort", f.thread ? "oldest" : state.sort);
   for (const [k, v] of Object.entries(extra || {})) p.set(k, v);
@@ -374,7 +376,8 @@ function renderList() {
     },
     h("span", { class: "who" }, h("span", { class: "source-tag" }, n.source),
       n.outgoing ? "To: " + (n.recipients || "\u2026") : n.author),
-    h("span", { class: "when" }, (n.starred ? "★ " : "") + when(n.time)),
+    h("span", { class: "when" }, (n.starred ? "★ " : "") + (!n.outgoing && n.answered ? "↩ " : "") +
+      when(n.time)),
     h("span", { class: "title" }, n.title, labelChips(n)),
     h("span", { class: "snippet" }, snippet(n.body)));
   });
