@@ -217,15 +217,31 @@ def list (c : Conn) : IO (Array (List String × String)) := do
   let rs ← c.command "LIST \"\" \"*\""
   return rs.filterMap Response.list?
 
-/-- Store a message (a byte string) in a mailbox, flagged `\Seen`: how a message sent by SMTP gets
-    into the sent folder, where the server does not put it there itself. The one change this
-    client ever makes to a mailbox. -/
-def append (c : Conn) (mailbox : String) (message : String) : IO Unit := do
+/-- Store a message (a byte string) in a mailbox, with `flags` (`\Seen` by default): how a
+    message sent by SMTP gets into the sent folder, where the server does not put it there itself,
+    and how a draft gets into the drafts folder (`\Draft \Seen`). -/
+def append (c : Conn) (mailbox : String) (message : String) (flags : String := "\\Seen") :
+    IO Unit := do
   let name ← match quote (encodeMailbox mailbox) with
     | .ok n => pure n
     | .error e => throw (IO.userError e)
-  discard <| c.command s!"APPEND {name} (\\Seen) \{{(toBytes message).size}}"
+  discard <| c.command s!"APPEND {name} ({flags}) \{{(toBytes message).size}}"
     (onContinuation := some message)
+
+/-- The UIDs of the messages in the selected mailbox that match `criteria` (`UID SEARCH`). -/
+def searchUids (c : Conn) (criteria : String) : IO (Array Nat) := do
+  let rs ← c.command s!"UID SEARCH {criteria}"
+  return rs.foldl (fun acc r => acc ++ (r.search?.getD #[])) #[]
+
+/-- Remove messages of the selected mailbox for good: flag them `\Deleted`, then expunge just
+    them with `UID EXPUNGE` (UIDPLUS, RFC 4315); a server without it expunges everything flagged
+    `\Deleted` in the mailbox, as any mail program would on leaving it. -/
+def deleteUids (c : Conn) (uids : Array Nat) : IO Unit := do
+  if uids.isEmpty then return
+  let set := ",".intercalate (uids.toList.map toString)
+  discard <| c.command s!"UID STORE {set} +FLAGS.SILENT (\\Deleted)"
+  if ← c.hasCap "UIDPLUS" then discard <| c.command s!"UID EXPUNGE {set}"
+  else discard <| c.command "EXPUNGE"
 
 /-- End the current `IDLE`. Only the first call per `IDLE` writes anything. -/
 def sendDone (c : Conn) : IO Unit := do

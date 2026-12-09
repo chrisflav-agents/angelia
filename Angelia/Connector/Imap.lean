@@ -55,6 +55,15 @@ and `username` and `password` / `passwordCommand`, which default to the account'
 account sends with a token from the same refresh token, for `smtp.oauth2Scope` (default: the
 account's scope) -- Microsoft 365 wants `https://outlook.office.com/SMTP.Send offline_access`,
 which the refresh token must have been granted, and SMTP AUTH enabled for the mailbox.
+
+## Drafts
+
+Any IMAP source can keep drafts, with or without `smtp` (`saveDraft`): the message is written as
+it would be sent, `Bcc` included, and stored with `APPEND` in the drafts folder, flagged `\Draft`
+(and `\Seen`), for a mail program to finish and send. Nothing is sent. The drafts folder is the
+mailbox the server flags `\Drafts` (RFC 6154); for a server that flags none, `draftsFolder` names
+it (default: a mailbox called `Drafts`). `deleteDraft` removes one again, found by its
+`Message-ID` among the messages flagged `\Draft`, so it never touches anything else.
 -/
 
 open Lean Angelia.Imap
@@ -87,6 +96,8 @@ structure Settings where
   syncSent : Bool
   /-- The sent folder by name, for a server that flags none `\Sent`. -/
   sentFolder : Option String
+  /-- The drafts folder by name, for a server that flags none `\Drafts`. -/
+  draftsFolder : Option String
   smtp : Option Smtp
   /-- Keep read state in step with the server, both ways (`\Seen`). -/
   readSync : Bool
@@ -181,6 +192,7 @@ def Settings.load (source : String) (dbPath : System.FilePath) (j : Json)
     folders := get "folders" #["INBOX"]
     syncSent := get "syncSent" true
     sentFolder := (j.getObjValAs? String "sentFolder").toOption
+    draftsFolder := (j.getObjValAs? String "draftsFolder").toOption
     readSync := get "readSync" true
     initialSync := get "initialSync" 50
     maxBytes := get "maxBytes" defaultMaxBytes
@@ -529,10 +541,72 @@ def send (source : SourceConfig) (dbPath : System.FilePath) (d : Draft) (origina
            payload := Json.mkObj [("folder", toJson folder), ("flags", toJson #["\\Seen"]),
              ("outgoing", true), ("truncated", false), ("raw", message)] }
 
-/-- A draft a mail account can send: every recipient an address (or a list of them). -/
+/-- A draft a mail account can send: every recipient an address (or a list of them), and every
+    part of a list one. -/
 def checkDraft (d : Draft) : Except String Unit := do
   for a in d.to ++ d.cc ++ d.bcc do
-    if (Mail.parseAddressList a).isEmpty then throw s!"not an address: {a}"
+    if (← Mail.checkAddressList a).isEmpty then throw s!"not an address: {a}"
+
+/-! ## Drafts -/
+
+/-- The drafts folder: the mailbox the server flags `\Drafts`, else `draftsFolder`, else one
+    called `Drafts`; `none` if the account has none of these. -/
+def draftsFolderOf (s : Settings) (c : Conn) : IO (Option String) := do
+  let listed ← c.list
+  if let some f := draftsMailbox? listed then return some f
+  let name := s.draftsFolder.getD "Drafts"
+  return listed.findSome? fun (_, n) => if n.toLower == name.toLower then some n else none
+
+/-- Store a draft in the account's drafts folder, flagged `\Draft`, never sending it: in reply to
+    the message whose raw payload is given, if one is (`In-Reply-To`, `References`). Returns its
+    `Message-ID` and the folder it went to. -/
+def saveDraft (source : SourceConfig) (dbPath : System.FilePath) (d : Draft)
+    (attachments : Array Mail.OutgoingAttachment) (original : Option Json) : IO SavedDraft := do
+  let s ← Settings.load source.name dbPath source.settings (checkCredentials := false)
+  let raw := original.bind (·.getObjValAs? String "raw" |>.toOption)
+  let (inReplyTo, references) := (raw.map Mail.replyThreading).getD (none, [])
+  let sender : Mail.Address := { name := s.name, addr := s.address }
+  let messageId := s!"{← randomToken 16}@{sender.domain}"
+  let message := Mail.compose
+    { «from» := sender, date := ← nowSeconds, messageId, inReplyTo, references, keepBcc := true }
+    d attachments
+  let c ← Conn.open s.transport
+  try
+    c.login (← s.credentials)
+    let some folder ← draftsFolderOf s c
+      | throw (IO.userError
+          "the account has no drafts folder: none is flagged \\Drafts; set 'draftsFolder'")
+    c.append folder message "\\Draft \\Seen"
+    c.logout
+    return { messageId, folder }
+  catch e =>
+    c.close
+    throw e
+
+/-- Delete a draft this API stored (`saveDraft`): the messages in `folder` flagged `\Draft` with
+    this `Message-ID`, and nothing else. Returns whether there was one; a draft already sent or
+    deleted elsewhere is simply gone. -/
+def deleteDraft (source : SourceConfig) (dbPath : System.FilePath) (messageId folder : String) :
+    IO Bool := do
+  let s ← Settings.load source.name dbPath source.settings (checkCredentials := false)
+  let id ← match quote s!"<{messageId}>" with
+    | .ok q => pure q
+    | .error e => throw (IO.userError e)
+  let c ← Conn.open s.transport
+  try
+    c.login (← s.credentials)
+    -- Renamed since? Then the drafts folder as it is now.
+    try discard <| c.select folder
+    catch e =>
+      let some f ← draftsFolderOf s c | throw e
+      discard <| c.select f
+    let uids ← c.searchUids s!"DRAFT HEADER Message-ID {id}"
+    c.deleteUids uids
+    c.logout
+    return !uids.isEmpty
+  catch e =>
+    c.close
+    throw e
 
 /-- Settings loaded for passing on read state, kept per source: their credentials keep an OAuth
     access token until it expires, rather than a refresh for every change. -/

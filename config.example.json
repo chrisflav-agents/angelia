@@ -17,6 +17,7 @@
       "folders": ["INBOX"],
       "initialSync": 50,
       "displayName": "Me Example",
+      "draftsFolder": "Drafts",
       "smtp": { "host": "smtp.example.org", "port": 465 }
     },
     {

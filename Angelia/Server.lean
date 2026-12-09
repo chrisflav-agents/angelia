@@ -14,8 +14,9 @@ server. TLS is left to a reverse proxy in front.
 Authentication is a single password (stored as a salted PBKDF2 hash in the configuration)
 exchanged for an opaque session token in an `HttpOnly` cookie, or — for clients other than the
 browser — an API token sent as `Authorization: Bearer agl_…`. A token carries a `Scope`: the
-sources and labels it may see, whether it may change anything, and whether it may send messages
-(replies and new ones, through the sources it sees). The scope is applied inside
+sources and labels it may see, whether it may change anything, whether it may send messages
+(replies and new ones, through the sources it sees), and whether it may keep drafts in them --
+which is apart from sending, on paths of its own (see "Drafts" below). The scope is applied inside
 the database queries, so nothing outside it is ever read on a token's behalf. Labels, rules, views and tokens
 themselves are managed from a logged-in session only, so a leaked token cannot widen itself or
 mint more tokens. Only hashes of sessions and tokens are stored.
@@ -482,7 +483,8 @@ def sources (ctx : AppContext) (scope : Scope) : ApiM ApiResponse := do
   ok (Json.mkObj [
     ("configured", toJson ((ctx.config.sources.filter (scope.allowsSource ·.name)).map fun s =>
       Json.mkObj [("name", s.name), ("kind", s.kind), ("enabled", s.enabled),
-        ("canSend", ((Connector.kind? s.kind).map (·.canSend s)).getD false)])),
+        ("canSend", ((Connector.kind? s.kind).map (·.canSend s)).getD false),
+        ("canDraft", ((Connector.kind? s.kind).map (·.canDraft s)).getD false)])),
     ("health", toJson health)])
 
 /-- `POST /api/tokens` body: `{"name": ..., "scope": {"sources": [...]|null,
@@ -565,6 +567,14 @@ def replyDraft (ctx : AppContext) (scope : Scope) (id : Int) (all : Bool) : ApiM
     | fail (.badRequest "this notification cannot be answered")
   pure d
 
+/-- That no recipient is blank and nothing carries a line break into a header. -/
+def checkHeaderFields (d : Draft) : ApiM Unit := do
+  for a in d.to ++ d.cc ++ d.bcc do
+    if a.trimAscii.isEmpty || a.any (fun c => c == '\r' || c == '\n') then
+      fail (.badRequest s!"not a recipient: {a}")
+  if d.subject.any (fun c => c == '\r' || c == '\n') then
+    fail (.badRequest "the subject cannot contain a line break")
+
 /-- A draft from a request body, each field taken from `base` where the body leaves it out. Whether
     its recipients are ones the source can send to is the source's to say (`Kind.checkDraft`);
     here, only that there is one, and that nothing carries a line break into a header. -/
@@ -574,13 +584,9 @@ def draftFrom (j : Json) (base : Draft := {}) : ApiM Draft := do
     bcc := (← field? j "bcc").getD base.bcc
     subject := (← field? j "subject").getD base.subject
     body := (← field? j "body").getD base.body }
-  let addrs := d.to ++ d.cc ++ d.bcc
-  if addrs.isEmpty then fail (.badRequest "a message needs a recipient ('to', 'cc' or 'bcc')")
-  for a in addrs do
-    if a.trimAscii.isEmpty || a.any (fun c => c == '\r' || c == '\n') then
-      fail (.badRequest s!"not a recipient: {a}")
-  if d.subject.any (fun c => c == '\r' || c == '\n') then
-    fail (.badRequest "the subject cannot contain a line break")
+  if (d.to ++ d.cc ++ d.bcc).isEmpty then
+    fail (.badRequest "a message needs a recipient ('to', 'cc' or 'bcc')")
+  checkHeaderFields d
   pure d
 
 /-- Send through a source, store what was sent, and answer with its notification. -/
@@ -616,6 +622,115 @@ def compose (ctx : AppContext) (scope : Scope) (name : String) (r : Req) : ApiM 
   let (source, kind) ← sendingSource ctx scope name
   sendAndStore ctx source kind (← draftFrom (← parseJson r.body)) none
 
+/-! ## Drafts
+
+Kept apart from sending, so that a client -- or a proxy in front of angelia, such as kleis -- can
+be allowed one and not the other. Drafts have paths of their own, which nothing else uses:
+
+* `POST /api/sources/<name>/drafts` stores a draft in the source -- for mail, in the drafts
+  folder, flagged `\Draft` -- and never sends it. Body: `{"to", "cc", "bcc": [addresses],
+  "subject", "body", "in_reply_to": <notification id>, "all": bool, "quote": bool,
+  "attachments": [{"filename", "contentType", "content": <base64>}]}`, every field optional.
+  With `in_reply_to` (a notification of the same source the token can see) the draft answers
+  it: `In-Reply-To` and `References` from the original, and whatever the body leaves out from
+  the prefilled reply -- recipients (`all` for everyone), `Re: <subject>`, and the original
+  quoted under the body unless `quote` is false. Answers `201` with the draft as listed.
+* `GET /api/sources/<name>/drafts`: the drafts stored so, newest first: `id`, `source`,
+  `createdAt`, `messageId`, `folder`, `to`, `cc`, `bcc`, `subject`, `inReplyTo`, `attachments`
+  (file names).
+* `DELETE /api/sources/<name>/drafts/<id>`: deletes one of those -- only those: it is found in
+  the folder by its `Message-ID` and the `\Draft` flag. `found` says whether it was still there
+  (it may have been sent or deleted in a mail program meanwhile); either way it is no longer
+  listed.
+
+A token needs `drafts` in its scope, and the source in it; `send` neither gives nor needs it.
+Which sources can keep drafts is the kind's to say (`Connector.Kind.canDraft`; every IMAP
+source), and `/api/sources` reports it as `canDraft`. `docs/drafts.md` documents all of it,
+with routes for a kleis manifest that allow drafts and not sending. -/
+
+/-- A source by name, its kind, and whether it can keep drafts. -/
+def draftingSource (ctx : AppContext) (scope : Scope) (name : String) :
+    ApiM (SourceConfig × Connector.Kind) := do
+  let some source := ctx.config.sources.find? (·.name == name)
+    | fail (.notFound s!"no source named '{name}'")
+  if !scope.allowsSource name then fail (.notFound s!"no source named '{name}'")
+  let some kind := Connector.kind? source.kind | fail (.server s!"unknown kind '{source.kind}'")
+  if !kind.canDraft source then fail (.badRequest s!"source '{name}' cannot keep drafts")
+  pure (source, kind)
+
+/-- Whether text is base64 as RFC 4648 writes it, line breaks allowed: decoding skips anything
+    else, which would silently turn a mistake into a different file. -/
+def isBase64 (s : String) : Bool :=
+  let cs := s.toList.filter (fun c => !c.isWhitespace)
+  let body := cs.reverse.dropWhile (· == '=') |>.reverse
+  cs.length % 4 == 0 && cs.length - body.length ≤ 2 &&
+    body.all fun c => c.isAlphanum || c == '+' || c == '/'
+
+/-- An attachment from a request: `{"filename", "contentType", "content": <base64>}`. -/
+def attachmentFrom (j : Json) : ApiM Mail.OutgoingAttachment := do
+  let filename : String ← field j "filename"
+  if filename.trimAscii.isEmpty then fail (.badRequest "an attachment needs a 'filename'")
+  let contentType : String := ((← field? j "contentType").getD "application/octet-stream").toLower
+  if !Mail.validContentType contentType then
+    fail (.badRequest s!"not a content type: {contentType}")
+  let content : String ← field j "content"
+  if !isBase64 content then fail (.badRequest s!"'{filename}': 'content' is not base64")
+  pure { filename, contentType, data := Mail.base64Decode content }
+
+/-- `POST /api/sources/<name>/drafts`: store a draft in the source, never send it. -/
+def createDraft (ctx : AppContext) (scope : Scope) (name : String) (r : Req) :
+    ApiM ApiResponse := do
+  let (source, kind) ← draftingSource ctx scope name
+  let j ← parseJson r.body
+  let inReplyTo : Option Int ← match ← field? j "in_reply_to" with
+    | some id => pure (some id)
+    | none => field? j "inReplyTo"
+  let all := ((← field? j "all") : Option Bool).getD false
+  let quote := ((← field? j "quote") : Option Bool).getD true
+  let (base, original) ← match inReplyTo with
+    | none => pure (({} : Draft), none)
+    | some id =>
+      let n ← visible ctx scope id
+      if n.source != name then
+        fail (.badRequest s!"notification {id} is not from source '{name}'")
+      let some payload ← ctx.dbM (Db.rawPayload · id) | fail (.notFound "no such notification")
+      let some d := kind.replyDraft source payload all
+        | fail (.badRequest "this notification cannot be answered")
+      pure (d, some payload)
+  let quoted := if quote then base.body else ""
+  let body := match ← field? j "body" with
+    | some b => b ++ quoted
+    | none => quoted
+  let d : Draft := {
+    to := (← field? j "to").getD base.to, cc := (← field? j "cc").getD base.cc
+    bcc := (← field? j "bcc").getD #[], subject := (← field? j "subject").getD base.subject
+    body }
+  checkHeaderFields d
+  if let .error e := kind.checkDraft d then fail (.badRequest e)
+  let attachments ← ((← field? j "attachments") : Option (Array Json)).getD #[] |>.mapM attachmentFrom
+  -- Not under the database lock: talking to a mail server takes seconds.
+  let saved ← match ← liftIO ((kind.saveDraft source ctx.config.dbPath d attachments original).toBaseIO) with
+    | .ok saved => pure saved
+    | .error e => fail (.badGateway s!"draft not stored: {e}")
+  let content := (toJson saved).mergeObj (Json.mkObj [
+    ("to", toJson d.to), ("cc", toJson d.cc), ("bcc", toJson d.bcc), ("subject", d.subject),
+    ("inReplyTo", toJson inReplyTo), ("attachments", toJson (attachments.map (·.filename)))])
+  let stored ← ctx.dbM (Db.addDraft · name content)
+  pure { status := .created, body := toJson stored }
+
+/-- `DELETE /api/sources/<name>/drafts/<id>`: delete a draft stored through the API, in the
+    source and from the list. -/
+def deleteDraft (ctx : AppContext) (scope : Scope) (name : String) (id : Int) :
+    ApiM ApiResponse := do
+  let (source, kind) ← draftingSource ctx scope name
+  let some stored ← ctx.dbM (Db.getDraft · name id) | fail (.notFound "no such draft")
+  let some saved := stored.saved | fail (.server "the stored draft is unreadable")
+  let found ← match ← liftIO ((kind.deleteDraft source ctx.config.dbPath saved).toBaseIO) with
+    | .ok found => pure found
+    | .error e => fail (.badGateway s!"draft not deleted: {e}")
+  discard <| ctx.dbM (Db.deleteDraft · name id)
+  ok (Json.mkObj [("deleted", true), ("found", found)])
+
 /-- The first path segments of the routes only a logged-in session may use. -/
 def sessionOnly : List String := ["second-factors", "tokens", "labels", "rules", "views"]
 
@@ -640,6 +755,8 @@ def dispatch (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
     if scope.write then pure () else fail (.forbidden "this token is read-only")
   let requireSend : ApiM Unit :=
     if scope.send then pure () else fail (.forbidden "this token may not send messages")
+  let requireDrafts : ApiM Unit :=
+    if scope.drafts then pure () else fail (.forbidden "this token may not keep drafts")
   match r.method, r.segments with
   | .get, ["me"] => ok principal.toJson
   | .get, ["notifications"] => listNotifications ctx scope r
@@ -653,6 +770,13 @@ def dispatch (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
     ok (toJson (← replyDraft ctx scope (← parseId id) all))
   | .post, ["notifications", id, "reply"] => requireSend; reply ctx scope (← parseId id) r
   | .post, ["sources", name, "messages"] => requireSend; compose ctx scope name r
+  | .post, ["sources", name, "drafts"] => requireDrafts; createDraft ctx scope name r
+  | .get, ["sources", name, "drafts"] =>
+    requireDrafts
+    discard <| draftingSource ctx scope name
+    ok (toJson (← ctx.dbM (Db.listDrafts · name)))
+  | .delete, ["sources", name, "drafts", id] =>
+    requireDrafts; deleteDraft ctx scope name (← parseId id)
   | .put, ["notifications", id, "labels", label] =>
     requireWrite; setLabel ctx scope (← parseId id) (← parseId label) true
   | .delete, ["notifications", id, "labels", label] =>

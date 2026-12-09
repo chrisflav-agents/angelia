@@ -308,4 +308,15 @@ def sentMailbox? (listed : Array (List String × String)) : Option String :=
   listed.findSome? fun (attrs, name) =>
     if attrs.any (·.toLower == "\\sent") then some name else none
 
+/-- The mailbox flagged `\Drafts` (RFC 6154), from `LIST` responses. -/
+def draftsMailbox? (listed : Array (List String × String)) : Option String :=
+  listed.findSome? fun (attrs, name) =>
+    if attrs.any (·.toLower == "\\drafts") then some name else none
+
+/-- The numbers of `* SEARCH 3 17 42`. -/
+def Response.search? (r : Response) : Option (Array Nat) := do
+  let vs ← r.untagged?
+  guard ((vs[0]? >>= Value.text?).map String.toUpper == some "SEARCH")
+  return (vs.extract 1).filterMap Value.nat?
+
 end Angelia.Imap

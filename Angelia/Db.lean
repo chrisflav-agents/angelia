@@ -160,6 +160,17 @@ def schemaSql : String := "
   );
   CREATE INDEX IF NOT EXISTS ref_event ON ref (source, external_id);
 
+  -- Drafts stored in a source through the API (`/api/sources/<name>/drafts`): what it lists, and
+  -- the only drafts it deletes. Sealed: the Message-ID and folder they are found by, and what
+  -- was written (recipients, subject, the notification answered).
+  CREATE TABLE IF NOT EXISTS api_draft (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    content BLOB NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS api_draft_source ON api_draft (source);
+
   -- Small facts about the database itself, such as which normalisers derived its notifications.
   CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -843,6 +854,56 @@ def setSecret (db : Conn) (source key value : String) : IO Unit := do
   let sealed ← Vault.seal (← Vault.keys) (secretAad source key) value
   db exec!"INSERT INTO secret (source, key, value) VALUES ({source}, {key}, {sealed})
     ON CONFLICT (source, key) DO UPDATE SET value = excluded.value"
+
+/-! ## Drafts -/
+
+private def draftAad (source : String) (id : Int) : String := s!"draft\x00{source}\x00{id}"
+
+/-- A draft stored through the API, as listed: its id here, and `content` (see `addDraft`). -/
+structure ApiDraft where
+  id : Int
+  source : String
+  createdAt : Int
+  /-- `messageId` and `folder` (a `SavedDraft`), and what was written. -/
+  content : Json
+
+def ApiDraft.saved (d : ApiDraft) : Option SavedDraft := (fromJson? d.content).toOption
+
+instance : ToJson ApiDraft where
+  toJson d := (d.content.setObjVal! "id" d.id).setObjVal! "source" d.source
+    |>.setObjVal! "createdAt" d.createdAt
+
+/-- Remember a draft stored in a source through the API; `content` carries at least the
+    `SavedDraft` fields. Returns its id. -/
+def addDraft (db : Conn) (source : String) (content : Json) : IO ApiDraft := do
+  let now ← nowSeconds
+  let k ← Vault.keys
+  withTransaction db do
+    let rows ← (← db query!"INSERT INTO api_draft (source, created_at, content)
+      VALUES ({source}, {i64 now}, {ByteArray.empty}) RETURNING id" as Int64).toArray
+    let id := rows[0]!.toInt
+    let sealed ← Vault.seal k (draftAad source id) content.compress
+    db exec!"UPDATE api_draft SET content = {sealed} WHERE id = {i64 id}"
+    return { id, source, createdAt := now, content }
+
+/-- The drafts stored through the API in `source`, newest first. -/
+def listDrafts (db : Conn) (source : String) : IO (Array ApiDraft) := do
+  let rows ← (← db query!"SELECT id, created_at, content FROM api_draft WHERE source = {source}
+    ORDER BY id DESC" as (Int64 × Int64 × ByteArray)).toArray
+  let k ← Vault.keys
+  rows.mapM fun (id, createdAt, sealed) => do
+    let text ← Vault.open k (draftAad source id.toInt) sealed
+    return { id := id.toInt, source, createdAt := createdAt.toInt
+             content := (Json.parse text).toOption.getD (Json.mkObj []) }
+
+/-- One draft stored through the API in `source`, by id. -/
+def getDraft (db : Conn) (source : String) (id : Int) : IO (Option ApiDraft) := do
+  return (← listDrafts db source).find? (·.id == id)
+
+def deleteDraft (db : Conn) (source : String) (id : Int) : IO Bool := do
+  let rows ← (← db query!"DELETE FROM api_draft WHERE source = {source} AND id = {i64 id}
+    RETURNING id" as Int64).toArray
+  return !rows.isEmpty
 
 /-! ## Meta -/
 
