@@ -610,8 +610,10 @@ private def NotificationRow.toNotification (k : Vault.Keys) (r : NotificationRow
            labels := ((r.labels.getD "").splitOn ",").filterMap String.toInt? |>.toArray
            time := r.time.toInt
            lastOutgoingAt := r.lastOutgoing.map (·.toInt)
-           answered := some (answeredAt (r.sentAt.map (·.toInt)) r.receivedAt.toInt
-             (r.lastOutgoing.map (·.toInt))) }
+           -- What was sent is not itself waiting for an answer.
+           answered := if data.outgoing then none
+             else some (answeredAt (r.sentAt.map (·.toInt)) r.receivedAt.toInt
+               (r.lastOutgoing.map (·.toInt))) }
 
 /-- A notification list query. `none` means "don't filter on this". -/
 structure Filter where
@@ -679,7 +681,11 @@ private def queryPage (db : Conn) (scope : Scope) (f : Filter) (candidates : Opt
       (SELECT group_concat(label_id) FROM notification_label WHERE notification_id = n.id),
       page.t, (SELECT max(CASE WHEN o.sent_at IS NULL OR o.sent_at > o.received_at THEN o.received_at
         ELSE o.sent_at END) FROM notification o
-        WHERE o.source = n.source AND o.thread_key = n.thread_key AND o.outgoing = 1)
+        WHERE o.source = n.source AND o.thread_key = n.thread_key AND o.outgoing = 1
+          AND ({lbls} IS NULL OR EXISTS (SELECT 1 FROM notification_label ol
+            WHERE ol.notification_id = o.id AND ol.label_id IN (SELECT value FROM json_each({lbls}))))
+          AND ({minT} IS NULL OR (CASE WHEN o.sent_at IS NULL OR o.sent_at > o.received_at
+            THEN o.received_at ELSE o.sent_at END) >= {minT}))
     FROM (SELECT id, t FROM (SELECT n.id,
       CASE WHEN {f.sort} = 'arrived' OR n.sent_at IS NULL OR n.sent_at > n.received_at
         THEN n.received_at ELSE n.sent_at END AS t
@@ -716,6 +722,8 @@ private def queryPage (db : Conn) (scope : Scope) (f : Filter) (candidates : Opt
         AND n.source NOT IN (SELECT value FROM json_each({unknown}))
         AND NOT EXISTS (SELECT 1 FROM notification o
           WHERE o.source = n.source AND o.thread_key = n.thread_key AND o.outgoing = 1
+            AND ({lbls} IS NULL OR EXISTS (SELECT 1 FROM notification_label ol
+              WHERE ol.notification_id = o.id AND ol.label_id IN (SELECT value FROM json_each({lbls}))))
             AND (CASE WHEN o.sent_at IS NULL OR o.sent_at > o.received_at THEN o.received_at
               ELSE o.sent_at END) >= (CASE WHEN n.sent_at IS NULL OR n.sent_at > n.received_at
               THEN n.received_at ELSE n.sent_at END)))))
@@ -836,7 +844,11 @@ def getNotification (db : Conn) (scope : Scope) (id : Int) : IO (Option Notifica
       CASE WHEN n.sent_at IS NULL OR n.sent_at > n.received_at THEN n.received_at
         ELSE n.sent_at END, (SELECT max(CASE WHEN o.sent_at IS NULL OR o.sent_at > o.received_at THEN o.received_at
         ELSE o.sent_at END) FROM notification o
-        WHERE o.source = n.source AND o.thread_key = n.thread_key AND o.outgoing = 1)
+        WHERE o.source = n.source AND o.thread_key = n.thread_key AND o.outgoing = 1
+          AND ({lbls} IS NULL OR EXISTS (SELECT 1 FROM notification_label ol
+            WHERE ol.notification_id = o.id AND ol.label_id IN (SELECT value FROM json_each({lbls}))))
+          AND ({minT} IS NULL OR (CASE WHEN o.sent_at IS NULL OR o.sent_at > o.received_at
+            THEN o.received_at ELSE o.sent_at END) >= {minT}))
     FROM notification n WHERE n.id = {i64 id}
       AND ({srcs} IS NULL OR n.source IN (SELECT value FROM json_each({srcs})))
       AND ({lbls} IS NULL OR EXISTS (SELECT 1 FROM notification_label sl

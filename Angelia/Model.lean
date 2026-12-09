@@ -109,10 +109,12 @@ structure Notification where
   /-- The time it is sorted and shown by: when it was sent, unless that is unknown or claims to
       be later than its arrival (a wrong clock), else when it arrived. -/
   time : Int
-  /-- The time of the latest outgoing message in its thread, if anything was sent in it. -/
+  /-- The time of the latest outgoing message in its thread, if anything was sent in it that
+      the reader may see (the token's labels and time window). -/
   lastOutgoingAt : Option Int := none
   /-- Whether something was sent in its thread at or after it (`Db.answeredAt`); `none` where
-      that cannot be known, because its source does not store what is sent. -/
+      that cannot be known, because its source does not store what is sent, and for what was
+      sent itself. -/
   answered : Option Bool := none
 deriving Inhabited
 

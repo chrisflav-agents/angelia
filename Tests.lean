@@ -867,6 +867,54 @@ def answeredTests (s : Suite) : IO Unit := do
     s.eq "unanswered" (← titles { state := "all", unanswered := true }) ["Other", "Re: Plans"]
     s.eq "unanswered leaves out sources that cannot tell"
       (← titles { state := "all", unanswered := true, unknownAnswers := #["mail"] }) []
+    -- What was sent is not itself waiting for an answer.
+    let all ← Db.listNotifications db Scope.full { state := "all", direction := some "all" }
+    s.eq "outgoing: answered is null" ((all.filter (·.data.outgoing)).toList.map (·.answered))
+      [none]
+    -- A text search finds what was sent only when the direction asks for it.
+    let q (text : String) : Option Search.Query := (Search.parse text).toOption
+    s.eq "search: incoming only" (← titles { state := "all", direction := some "in", q := q "plans" })
+      ["Plans", "Re: Plans"]
+    let both : Db.Filter := { state := "all", direction := some "all", q := q "plans" }
+    s.eq "search: with direction all, the sent one too"
+      ((← Db.listNotifications db Scope.full { both with sort := "oldest" }).toList.map
+        (·.data.outgoing)) [false, true, false]
+    s.eq "search: a word only sent, direction in"
+      (← titles { state := "all", direction := some "in", q := q "yes" }) []
+    s.eq "search: a word only sent, direction out"
+      (← titles { state := "all", direction := some "out", q := q "yes" }) ["Re: Plans"]
+    s.eq "search: a word only sent, in the sent folder" (← titles { state := "sent", q := q "yes" })
+      ["Re: Plans"]
+    s.eq "search: and unanswered"
+      (← titles { state := "all", direction := some "in", unanswered := true, q := q "plans" })
+      ["Re: Plans"]
+    -- Answers count only if the token may see them: its labels and its time window.
+    let some plans := all.find? (·.data.title == "Plans") | s.check "the root is listed" false
+    let some reply := all.find? (·.data.outgoing) | s.check "the reply is listed" false
+    let lbl ← Db.createLabel db "scoped" "#000000"
+    Db.setLabel db plans.id lbl.id true
+    let byLabel : Scope := { labels := some #[lbl.id] }
+    let seen (scope : Scope) (title : String) : IO (Option Bool × Option Int) := do
+      let ns ← Db.listNotifications db scope { state := "all" }
+      let some n := ns.find? (·.data.title == title) | return (none, none)
+      return (n.answered, n.lastOutgoingAt)
+    s.eq "label scope: a reply outside it does not count" (← seen byLabel "Plans") (some false, none)
+    s.eq "label scope: one notification"
+      ((← Db.getNotification db byLabel plans.id).map (·.lastOutgoingAt)) (some none)
+    s.eq "label scope: unanswered"
+      ((← Db.listNotifications db byLabel { state := "all", unanswered := true }).toList.map
+        (·.data.title)) ["Plans"]
+    Db.setLabel db reply.id lbl.id true
+    s.eq "label scope: a reply inside it counts" (← seen byLabel "Plans") (some true, some at11)
+    s.eq "label scope: one notification, answered"
+      ((← Db.getNotification db byLabel plans.id).map (·.lastOutgoingAt)) (some (some at11))
+    s.eq "label scope: answered is not unanswered"
+      ((← Db.listNotifications db byLabel { state := "all", unanswered := true }).size) 0
+    Db.setLabel db reply.id lbl.id false
+    Db.setLabel db plans.id lbl.id false
+    s.eq "no time scope: the last reply" (← seen Scope.full "Re: Plans") (some false, some at11)
+    s.eq "time scope: a reply before it does not count"
+      (← seen { since := some (at11 + 60) } "Re: Plans") (some false, none)
     -- A larger history: the older sent message is backfilled, once.
     let (ctx2, st2) ← imapCtx dbPath transport [("sentHistory", toJson 5)]
     let n ← Connector.ImapSource.syncFolder ctx2 st2 c "Sent" (outgoing := true)

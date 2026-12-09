@@ -481,7 +481,7 @@ def idleWatchdog (ctx : ConnectorCtx) (c : Conn) (generation : IO.Ref Nat) (minu
       c.close
 
 /-- What a worker watches: a folder by name, or the account's sent folder, whatever the server
-    calls it (`sentFolder`, else the mailbox it flags `\Sent`), looked up on every connect. -/
+    calls it (`sentFolderOf`), looked up on every connect. -/
 inductive Target where
   | folder (name : String)
   | sent

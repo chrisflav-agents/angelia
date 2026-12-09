@@ -26,7 +26,7 @@ and never shows in the inbox.
 | Setting (IMAP)    | Default                   | Meaning                                       |
 |-------------------|---------------------------|-----------------------------------------------|
 | `syncSent`        | `true`                    | Sync the sent folder at all                   |
-| `sentFolder`      | none                      | Its name, for a server that flags none `\Sent` |
+| `sentFolder`      | none                      | Its name, for a server that flags none `\Sent` (a mailbox flagged `\Sent` wins over it) |
 | `sentFolderNames` | see above                 | Names tried after that                        |
 | `sentHistory`     | `1000`                    | How many of the newest sent messages to store |
 
@@ -38,9 +38,12 @@ Every notification has these fields:
 * `answered`: `true` if something was sent in its thread, from the same source, at or after its
   time. In a thread that was answered and then written to again, the newer messages are
   unanswered and the older ones are answered. The value is `null` when this cannot be known
-  because the source does not store what is sent (see below), and `true` for outgoing messages
+  because the source does not store what is sent (see below), and for outgoing messages
   themselves.
 * `lastOutgoingAt`: the time (Unix seconds) of the thread's latest outgoing message, or `null`.
+
+Both count only outgoing messages the caller may see: for an API token limited to labels or to a
+time window, a reply outside them does not mark the thread answered.
 
 `GET /api/notifications` takes:
 
@@ -49,6 +52,9 @@ Every notification has these fields:
   anything: sent messages are never listed unless asked for.
 * `unanswered=1`: only received messages that are not answered. Messages from sources that cannot
   tell (`answersKnown: false`) are left out.
+
+Both combine with the other filters, the text search (`q`, `author`) included: a search finds
+sent messages only with `direction=out` or `all` (or `state=sent`).
 
 For example, the threads that still need an answer are
 `GET /api/notifications?unanswered=1&state=all`, which returns the newest unanswered message of
@@ -70,3 +76,10 @@ account sends is stored, and `answersKnown`, which is true only when `outgoing.s
 
 When a source is not `indexed`, a reply sent through angelia still marks its thread as answered,
 but `answered` is otherwise `null`, never `false`.
+
+## Changes
+
+* A mailbox the server flags `\Sent` (RFC 6154 SPECIAL-USE) now takes precedence over a
+  configured `sentFolder`, which is used only when the server flags none. An account whose
+  `sentFolder` names some other mailbox than the flagged one now syncs the flagged one.
+* Outgoing notifications report `answered: null` (they used to report `true`).
