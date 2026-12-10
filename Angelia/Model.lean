@@ -127,6 +127,13 @@ structure Notification where
   /-- The time it is sorted and shown by: when it was sent, unless that is unknown or claims to
       be later than its arrival (a wrong clock), else when it arrived. -/
   time : Int
+  /-- The time of the latest outgoing message in its thread, if anything was sent in it that
+      the reader may see (the token's labels and time window). -/
+  lastOutgoingAt : Option Int := none
+  /-- Whether something was sent in its thread at or after it (`Db.answeredAt`); `none` where
+      that cannot be known, because its source does not store what is sent, and for what was
+      sent itself. -/
+  answered : Option Bool := none
 deriving Inhabited
 
 instance : ToJson Notification where
@@ -137,7 +144,9 @@ instance : ToJson Notification where
     ("sentAt", toJson n.data.sentAt), ("receivedAt", n.receivedAt), ("read", n.read),
     ("archived", n.archived), ("starred", n.starred), ("labels", toJson n.labels),
     ("attachments", toJson n.data.attachments), ("outgoing", n.data.outgoing),
-    ("recipients", n.data.recipients), ("time", n.time)]
+    ("recipients", n.data.recipients), ("time", n.time),
+    ("direction", if n.data.outgoing then "out" else "in"), ("answered", toJson n.answered),
+    ("lastOutgoingAt", toJson n.lastOutgoingAt)]
 
 /-- A user-defined label. Labels are how notifications are organised, independently of where they
     came from. -/

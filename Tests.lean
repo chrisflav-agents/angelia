@@ -4,7 +4,8 @@ import Angelia
 # Tests
 
 Pure-function tests over recorded or hand-written protocol data, and end-to-end tests against
-the fake servers in `test/` (python3 and nc). `lake test` runs them.
+the fake servers in `test/` (which need `python3` and `nc`), the IMAP connector's with a database
+in a temporary directory. `lake test` runs them, from the repository's root.
 -/
 
 open Lean Angelia Angelia.Mail Angelia.Imap Angelia.SecondFactor
@@ -498,6 +499,169 @@ def vaultTests (s : Suite) : IO Unit := do
   s.eq "content roundtrips" (← Vault.open k "row 1" c) "Grüße"
   s.check "content is bound to its row" ((← (Vault.open k "row 2" c).toBaseIO) matches .error _)
 
+def searchTests (s : Suite) : IO Unit := do
+  IO.println "search: words and queries"
+  s.eq "case and umlauts fold" (Search.words "Müller, MÜLLER; Mueller muller")
+    #["muller", "muller", "muller", "muller"]
+  s.eq "sharp s, accents, ligatures" (Search.words "Straße Café Æsop ẞ")
+    #["strasse", "cafe", "asop", "ss"]
+  s.eq "punctuation separates" (Search.words "anna@faber.example: e-mail — „Grüße“ (2026)")
+    #["anna", "faber", "example", "e", "mail", "grusse", "2026"]
+  s.eq "other scripts stay" (Search.words "Привет мир") #["Привет", "мир"]
+  let w (word : String) (p := false) : Search.Piece := { word, isPrefix := p }
+  s.eq "words" (Search.parse "Bootcamp  Bonn").toOption (some { must := #[#[w "bootcamp"], #[w "bonn"]] })
+  s.eq "phrase" (Search.parse "\"Bootcamp Bonn\" faber").toOption
+    (some { must := #[#[w "bootcamp", w "bonn"], #[w "faber"]] })
+  s.eq "prefix" (Search.parse "boot*").toOption (some { must := #[#[w "boot" true]] })
+  s.eq "prefix in a phrase" (Search.parse "\"bootcamp bon*\"").toOption
+    (some { must := #[#[w "bootcamp", w "bon" true]] })
+  s.eq "punctuated term is a phrase" (Search.parse "anna@faber.example").toOption
+    (some { must := #[#[w "anna", w "faber", w "example"]] })
+  s.eq "exclusion" (Search.parse "bonn -bootcamp -\"x y\"").toOption
+    (some { must := #[#[w "bonn"]], mustNot := #[#[w "bootcamp"], #[w "x", w "y"]] })
+  s.eq "unterminated quote runs to the end" (Search.parse "\"a b").toOption
+    (some { must := #[#[w "a", w "b"]] })
+  s.check "short prefix refused" (Search.parse "b*" matches .error _)
+  s.check "short once folded" (Search.parse "äe*" matches .error _)
+  s.check "only exclusions refused" (Search.parse "-bonn" matches .error _)
+  s.check "nothing to search refused" (Search.parse " !!! " matches .error _)
+  let doc := #[Search.words "Bootcamp in Bonn", Search.words "Anna Faber <anna@faber.example>",
+    Search.words "Die Anmeldung zum Bootcamp Bonn läuft. Grüße, Jürgen Müller", Search.words "plan.pdf"]
+  let hit (q : String) := match Search.parse q with
+    | .ok q => q.matches doc
+    | .error _ => false
+  s.check "word" (hit "bootcamp")
+  s.check "words anywhere" (hit "faber anmeldung pdf")
+  s.check "whole words only" (!hit "boot")
+  s.check "prefix" (hit "boot*" && hit "anmeld*" && hit "BOOTCAMP*")
+  s.check "phrase" (hit "\"bootcamp bonn\"" && hit "\"in bonn\"")
+  s.check "phrase words apart" (!hit "\"bonn bootcamp\"")
+  s.check "phrase does not span fields" (!hit "\"bonn anna\"")
+  s.check "umlauts either way" (hit "mueller" && hit "MÜLLER" && hit "muller" && hit "grüsse"
+    && hit "laeuft")
+  s.check "exclusion" (!hit "bonn -faber" && hit "bonn -hamburg")
+  s.check "every term" (!hit "bootcamp hamburg")
+  -- The reference vectors of the SipHash paper: key 00 01 … 0f, messages 00 01 … of each length.
+  let sk := Crypto.SipKey.ofBytes (ByteArray.mk ((List.range 16).map (·.toUInt8)).toArray)
+  let msg (n : Nat) := ByteArray.mk ((List.range n).map (·.toUInt8)).toArray
+  s.eq "siphash, empty" (Crypto.sipHash24 sk (msg 0)) 0x726fdb47dd0e0e31
+  s.eq "siphash, one byte" (Crypto.sipHash24 sk (msg 1)) 0x74f839c593dc67fd
+  s.eq "siphash, fifteen bytes" (Crypto.sipHash24 sk (msg 15)) 0xa129ca6149be45e5
+  let hk := sk
+  -- What a matching query looks up is always in what the document is indexed under.
+  let terms := Search.indexTerms hk doc
+  for q in ["bootcamp", "bo*", "mue*", "boo*", "boot*", "bootc*", "bootcamp*", "\"bootcamp bon*\"", "mueller",
+      "anna@faber.example", "Grüße", "pla*"] do
+    match Search.parse q with
+    | .ok pq => s.check s!"index covers '{q}'" (pq.matches doc && (pq.terms hk).all terms.contains)
+    | .error e => s.check s!"index covers '{q}'" false e
+  s.check "terms are distinct" (terms.toList.eraseDups.length == terms.size)
+  s.check "terms fit six bytes" (terms.all fun t => 0 ≤ t && t < 2 ^ 47)
+  s.eq "time: seconds" (Server.parseTime "1796000000") (some 1796000000)
+  s.eq "time: a day" (Server.parseTime "2026-12-05") (some 1796428800)
+  s.eq "time: ISO 8601" (Server.parseTime "2026-12-05T01:00:00+01:00") (some 1796428800)
+  s.eq "time: garbage" (Server.parseTime "yesterday") none
+
+/-- The search index in a database: kept in step with inserts, replays and deletes, filled for
+    notifications stored before it, and queried with filters and paging. -/
+def searchDbTests (s : Suite) : IO Unit := do
+  IO.println "search: database"
+  let dir ← IO.FS.createTempDir
+  let db ← Db.connect (dir / "test.sqlite")
+  Db.migrate db
+  Vault.install (← IO.getRandomBytes 32)
+  let t0 := 1796000000
+  let add (i : Nat) (src kind author title body : String) : IO Int := do
+    let ev : RawEvent := { externalId := s!"e{i}", payload := Json.str "" }
+    let some rawId ← Db.insertRaw db src ev (t0 + i * 100) | throw (IO.userError "duplicate")
+    Db.upsertNotification db rawId src ev.externalId
+      { kind, author, title, body, sentAt := some (t0 + i * 100) } (t0 + i * 100) false false
+  let a ← add 1 "mail" "mail" "Anna Faber <anna@faber.example>" "Bootcamp" "Anmeldung zum Bootcamp in Bonn"
+  let b ← add 2 "mail" "mail" "Jürgen Müller <jm@example.org>" "Re: Bootcamp" "Das Bootcamp Bonn beginnt"
+  let c ← add 3 "zulip" "message" "Anna Faber" "#lean > bootcamp" "bonn? bootcamps are fun"
+  let d ← add 4 "github" "PullRequest" "faber-bot" "Fix the boot loader" "nothing about camps"
+  let e ← add 5 "mail" "mail" "Clara Klein" "Woche" "Grüße aus Köln"
+  let ids (f : Db.Filter) : IO (Array Int) := do
+    return (← Db.listNotifications db Scope.full { f with state := "all" }).map (·.id)
+  let q (text : String) : Option Search.Query := (Search.parse text).toOption
+  Db.indexComplete.set true
+  s.eq "word" (← ids { q := q "bootcamp" }) #[c, b, a]
+  s.eq "case and umlauts" (← ids { q := q "MUELLER" }) #[b]
+  s.eq "umlauts in the text and the query" (← ids { q := q "grüsse koeln" }) #[e]
+  s.eq "prefix" (← ids { q := q "bootc*" }) #[c, b, a]
+  s.eq "prefix of six and more" (← ids { q := q "bootcam*" }) #[c, b, a]
+  s.eq "prefix of two" (← ids { q := q "bo*" }) #[d, c, b, a]
+  s.eq "prefix of folded umlaut" (← ids { q := q "mue*" }) #[b]
+  s.eq "phrase" (← ids { q := q "\"bootcamp bonn\"" }) #[b]
+  s.eq "both words, apart" (← ids { q := q "bootcamp bonn" }) #[c, b, a]
+  s.eq "exclusion" (← ids { q := q "bootcamp -faber" }) #[b]
+  s.eq "attachment-less author words" (← ids { q := q "faber" }) #[d, c, a]
+  s.eq "no match" (← ids { q := q "hamburg" }) #[]
+  s.eq "source" (← ids { q := q "faber", source := some "mail" }) #[a]
+  s.eq "kind" (← ids { q := q "faber", kind := some "PullRequest" }) #[d]
+  s.eq "kind without q" (← ids { kind := some "message" }) #[c]
+  s.eq "author" (← ids { author := q "faber" }) #[d, c, a]
+  s.eq "author phrase" (← ids { author := q "\"anna faber\"" }) #[c, a]
+  s.eq "author with q" (← ids { author := q "faber", q := q "bonn*" }) #[c, a]
+  s.eq "author and source" (← ids { author := q "faber", source := some "zulip" }) #[c]
+  s.eq "since" (← ids { q := q "faber", since := some (t0 + 300) }) #[d, c]
+  s.eq "until, exclusive" (← ids { q := q "faber", «until» := some (t0 + 300) }) #[a]
+  s.eq "since and until" (← ids { since := some (t0 + 200), «until» := some (t0 + 400) }) #[c, b]
+  let inScope ← Db.listNotifications db { sources := some #["zulip"] } { state := "all", q := q "faber" }
+  s.eq "scope applies" (inScope.map (·.id)) #[c]
+  -- Paging: two at a time, by the cursor of the last one.
+  let mut seen := #[]
+  let mut before := none
+  repeat
+    let page ← Db.listNotifications db Scope.full
+      { state := "all", q := q "bootc*", limit := 2, before }
+    seen := seen ++ page.map (·.id)
+    let some last := page.back? | break
+    if page.size < 2 then break
+    before := some (last.time, last.id)
+  s.eq "paged" seen #[c, b, a]
+  s.eq "oldest first" (← ids { q := q "bootc*", sort := "oldest" }) #[a, b, c]
+  -- A replay changes what is found.
+  let some raw := (← (← db query!"SELECT raw_id FROM notification WHERE id = {Int64.ofInt e}"
+    as Int64).toArray)[0]? | s.check "raw id" false
+  let changed : NotificationData :=
+    { kind := "mail", author := "Clara Klein", title := "Woche", body := "Grüße aus Hamburg" }
+  discard <| Db.upsertNotification db raw.toInt "mail" "e5"
+    { changed with sentAt := some (t0 + 500) } (t0 + 500) false false
+  s.eq "replay: new words" (← ids { q := q "hamburg" }) #[e]
+  s.eq "replay: old words gone" (← ids { q := q "koln" }) #[]
+  let blockSize := (← (← db query!"SELECT sum(length(ids)) FROM search_block" as Int64).toArray)[0]!
+  discard <| Db.upsertNotification db raw.toInt "mail" "e5"
+    { changed with sentAt := some (t0 + 500) } (t0 + 500) false false
+  s.eq "replay of the same: nothing added"
+    (← (← db query!"SELECT sum(length(ids)) FROM search_block" as Int64).toArray)[0]! blockSize
+  let indexed (id : Int) : IO Bool := do
+    return !(← (← db query!"SELECT 1 FROM search_doc WHERE notification_id = {Int64.ofInt id}"
+      as Int64).toArray).isEmpty
+  s.check "indexed" (← indexed d)
+  s.eq "found before the delete" (← ids { q := q "loader" }) #[d]
+  db exec!"DELETE FROM notification WHERE id = {Int64.ofInt d}"
+  s.check "delete: no longer indexed" (!(← indexed d))
+  s.eq "delete: not found" (← ids { q := q "loader" }) #[]
+  -- A database from before the index: version 3, nothing indexed.
+  db.exec "DROP TABLE search_block; DROP TABLE search_doc; DROP TRIGGER notification_unindex;
+    DROP INDEX notification_list; CREATE INDEX notification_list ON notification
+    (archived, outgoing, read, starred, source, thread_key, sent_at, received_at);
+    PRAGMA user_version = 3"
+  Db.migrate db
+  s.eq "migrated" (← (← db query!"PRAGMA user_version" as Int64).toArray) #[4]
+  let idx ← (← db query!"SELECT sql FROM sqlite_master WHERE name = 'notification_list'"
+    as String).toArray
+  s.check "list index has kind" (idx.any (·.endsWith "received_at, kind)"))
+  Db.indexComplete.set false
+  s.eq "before indexing: found on the text" (← ids { q := q "bootcamp" }) #[c, b, a]
+  s.eq "indexing" (← Db.indexPending db (batch := 2)) 4
+  s.check "indexed then" (← Db.indexComplete.get)
+  s.eq "after indexing" (← ids { q := q "bootcamp" }) #[c, b, a]
+  s.eq "after indexing, prefix" (← ids { q := q "bootc*", source := some "zulip" }) #[c]
+  s.eq "nothing left to index" (← Db.indexPending db) 0
+  IO.FS.removeDirAll dir
+
 def changeTests (s : Suite) : IO Unit := do
   IO.println "changes"
   let (start, _) ← changesSince 0
@@ -666,21 +830,34 @@ def draftTests (s : Suite) : IO Unit := do
   s.eq "scope: send does not give drafts" (scope (Json.mkObj [("send", true)])) (some false)
   s.eq "scope: drafts" (scope (Json.mkObj [("drafts", true)])) (some true)
 
-/-- Run a fake IMAP server (`test/fake_imap.py`) on `port` for `act`. -/
-def withFakeImap (port : Nat) (args : Array String) (act : IO α) : IO α := do
-  let dir ← IO.FS.createTempDir
-  let child ← IO.Process.spawn { cmd := "python3", stderr := .null, stdout := .null
-                                 args := #["test/fake_imap.py", dir.toString, toString port] ++ args }
+/-- Run a fake IMAP server (`test/fake_imap.py`) serving `dir` on `port`, with `args`, for `act`,
+    which gets the connector's `transport` to it. -/
+def withFakeImapOn (dir : System.FilePath) (port : Nat) (args : Array String)
+    (act : Array String → IO α) : IO α := do
+  let child ← IO.Process.spawn {
+    cmd := "python3",
+    args := #["test/fake_imap.py", dir.toString, toString port] ++ args,
+    stdin := .null, stdout := .null, stderr := .null }
+  let transport := #["nc", "127.0.0.1", toString port]
   try
-    for _ in [0:100] do
-      let out ← IO.Process.output { cmd := "nc", args := #["-z", "127.0.0.1", toString port] }
-      if out.exitCode == 0 then break
+    -- Up, and has read the directory.
+    for _ in [0:50] do
       IO.sleep 100
-    act
+      let ok ← (do
+        let c ← Conn.open (.command transport)
+        c.logout : IO Unit).toBaseIO
+      if ok matches .ok _ then break
+    IO.sleep 500
+    act transport
   finally
     child.kill
     discard child.wait
-    IO.FS.removeDirAll dir
+
+/-- Run a fake IMAP server on `port`, serving an empty directory, for `act`. -/
+def withFakeImap (port : Nat) (args : Array String) (act : IO α) : IO α := do
+  let dir ← IO.FS.createTempDir
+  try withFakeImapOn dir port args fun _ => act
+  finally IO.FS.removeDirAll dir
 
 def imapSource (port : Nat) (extra : List (String × Json) := []) : SourceConfig :=
   { name := "mail", kind := "imap", settings := Json.mkObj ([("kind", Json.str "imap"),
@@ -859,6 +1036,269 @@ def draftImapTests (s : Suite) : IO Unit := do
     s.eq "deleted once only" (← apiRequest ctx drafter .delete (path ++ [toString id])).status .notFound
     IO.FS.removeDirAll dir
 
+/-! ## Sent mail and answered threads, against `test/fake_imap.py` -/
+
+def mailFile (name : String) (lines : List String) (dir : System.FilePath) : IO Unit :=
+  IO.FS.writeFile (dir / name) ("\n".intercalate lines ++ "\n")
+
+/-- A mailbox: a thread answered and written to again, and a thread answered only by an older
+    message in the sent folder (`s1`), which a sync with `sentHistory := 1` leaves out. -/
+def writeMailbox (dir : System.FilePath) : IO Unit := do
+  mailFile "in1.eml" ["From: Ann <ann@example.org>", "To: me@example.org", "Subject: Plans",
+    "Message-ID: <root@example.org>", "Date: Mon, 19 Oct 2026 10:00:00 +0000", "", "Friday?"] dir
+  mailFile "in2.eml" ["From: Ann <ann@example.org>", "To: me@example.org", "Subject: Re: Plans",
+    "Message-ID: <again@example.org>", "In-Reply-To: <r1@example.org>",
+    "References: <root@example.org> <r1@example.org>", "Date: Mon, 19 Oct 2026 12:00:00 +0000",
+    "", "And Saturday?"] dir
+  mailFile "in3.eml" ["From: Bob <bob@example.org>", "To: me@example.org", "Subject: Other",
+    "Message-ID: <other@example.org>", "Date: Mon, 19 Oct 2026 10:30:00 +0000", "", "Hi"] dir
+  mailFile "s1.sent.eml" ["From: Me <me@example.org>", "To: bob@example.org", "Subject: Re: Other",
+    "Message-ID: <r0@example.org>", "In-Reply-To: <other@example.org>",
+    "References: <other@example.org>", "Date: Mon, 19 Oct 2026 10:45:00 +0000", "", "Hello"] dir
+  mailFile "s2.sent.eml" ["From: Me <me@example.org>", "To: ann@example.org", "Subject: Re: Plans",
+    "Message-ID: <r1@example.org>", "In-Reply-To: <root@example.org>",
+    "References: <root@example.org>", "Date: Mon, 19 Oct 2026 11:00:00 +0000", "", "Yes"] dir
+
+/-- Run `act` against a fake IMAP server serving `dir` on a random port, with its sent folder as
+    `sent` says (and `more` of its options). -/
+def withFakeImapDir (dir : System.FilePath) (sent : String) (act : Array String → IO α)
+    (more : Array String := #[]) : IO α := do
+  withFakeImapOn dir (20000 + (← IO.rand 0 20000)) (#[sent] ++ more) act
+
+def imapCtx (dbPath : System.FilePath) (transport : Array String) (extra : List (String × Json))
+    (stop := false) : IO (ConnectorCtx × Connector.ImapSource.Settings) := do
+  let base : List (String × Json) := [("kind", "imap"), ("transport", toJson transport),
+    ("username", "me@example.org"), ("password", "x"), ("readSync", false)]
+  let settings := Json.mkObj (base ++ extra)
+  let source : SourceConfig := { name := "mail", kind := "imap", settings }
+  let ctx : ConnectorCtx := {
+    source, dbPath, db := ← Db.connect dbPath,
+    normalize := Connector.ImapSource.normalize, stop := ← IO.mkRef stop }
+  return (ctx, ← Connector.ImapSource.Settings.load "mail" dbPath settings)
+
+/-- The sent folder's state as recorded by a session that stops as soon as it has looked. -/
+def sentStateWith (dbPath : System.FilePath) (dir : System.FilePath) (sent : String)
+    (extra : List (String × Json) := []) : IO Json :=
+  withFakeImapDir dir sent fun transport => do
+    let (ctx, s) ← imapCtx dbPath transport extra (stop := true)
+    Connector.ImapSource.session ctx s .sent
+    Connector.ImapSource.outgoingStatus ctx.source ctx.db
+
+def answeredTests (s : Suite) : IO Unit := do
+  IO.println "answered threads"
+  s.eq "answered: a reply after it" (Db.answeredAt (some 100) 200 (some 150)) true
+  s.eq "answered: at the same time" (Db.answeredAt (some 100) 200 (some 100)) true
+  s.eq "answered: only before it" (Db.answeredAt (some 100) 200 (some 90)) false
+  s.eq "answered: nothing sent" (Db.answeredAt (some 100) 200 none) false
+  s.eq "answered: a date in the future counts as its arrival"
+    (Db.answeredAt (some 500) 200 (some 300)) true
+  s.eq "notification json: direction and answers"
+    (((toJson ({ (default : Notification) with answered := some true, lastOutgoingAt := some 5 })
+      |>.getObjValAs? String "direction").toOption))
+    (some "in")
+  let tmp ← IO.FS.createTempDir
+  let dir := tmp / "mail"
+  IO.FS.createDirAll dir
+  writeMailbox dir
+  Vault.install (← IO.getRandomBytes 32)
+  let dbPath := tmp / "test.sqlite"
+  let db ← Db.connect dbPath
+  Db.migrate db
+  let titles (f : Db.Filter) : IO (List String) := do
+    let ns ← Db.listNotifications db Scope.full { f with sort := "oldest" }
+    return ns.toList.map (·.data.title)
+  let answered (title : String) : IO (Option Bool × Option Int) := do
+    let ns ← Db.listNotifications db Scope.full { state := "all" }
+    let some n := ns.find? (·.data.title == title) | return (none, none)
+    return (n.answered, n.lastOutgoingAt)
+  withFakeImapDir dir "flagged" fun transport => do
+    let (ctx, st) ← imapCtx dbPath transport [("sentHistory", toJson 1)]
+    let c ← Conn.open (.command transport)
+    c.login (← st.credentials)
+    discard <| Connector.ImapSource.syncFolder ctx st c "INBOX"
+    let sent ← Connector.ImapSource.sentFolderOf st c
+    s.eq "sent folder: by \\Sent" sent (some "Sent")
+    discard <| Connector.ImapSource.syncFolder ctx st c "Sent" (outgoing := true)
+    s.eq "default list: incoming only" (← titles {}) ["Plans", "Other", "Re: Plans"]
+    s.eq "direction in" (← titles { state := "all", direction := some "in" })
+      ["Plans", "Other", "Re: Plans"]
+    s.eq "direction out: the newest sent only, with sentHistory 1"
+      (← titles { state := "all", direction := some "out" }) ["Re: Plans"]
+    s.eq "direction all: the thread together"
+      ((← Db.listNotifications db Scope.full { state := "all", direction := some "all", sort := "oldest" }).toList.map fun n => (n.data.title, n.data.outgoing))
+      [("Plans", false), ("Other", false), ("Re: Plans", true), ("Re: Plans", false)]
+    let at11 : Int := 1792407600 -- Mon, 19 Oct 2026 11:00:00 +0000
+    s.eq "the root: answered" (← answered "Plans") (some true, some at11)
+    s.eq "not answered yet" (← answered "Other") (some false, none)
+    s.eq "unanswered" (← titles { state := "all", unanswered := true }) ["Other", "Re: Plans"]
+    s.eq "unanswered leaves out sources that cannot tell"
+      (← titles { state := "all", unanswered := true, unknownAnswers := #["mail"] }) []
+    -- What was sent is not itself waiting for an answer.
+    let all ← Db.listNotifications db Scope.full { state := "all", direction := some "all" }
+    s.eq "outgoing: answered is null" ((all.filter (·.data.outgoing)).toList.map (·.answered))
+      [none]
+    -- A text search finds what was sent only when the direction asks for it.
+    let q (text : String) : Option Search.Query := (Search.parse text).toOption
+    s.eq "search: incoming only" (← titles { state := "all", direction := some "in", q := q "plans" })
+      ["Plans", "Re: Plans"]
+    let both : Db.Filter := { state := "all", direction := some "all", q := q "plans" }
+    s.eq "search: with direction all, the sent one too"
+      ((← Db.listNotifications db Scope.full { both with sort := "oldest" }).toList.map
+        (·.data.outgoing)) [false, true, false]
+    s.eq "search: a word only sent, direction in"
+      (← titles { state := "all", direction := some "in", q := q "yes" }) []
+    s.eq "search: a word only sent, direction out"
+      (← titles { state := "all", direction := some "out", q := q "yes" }) ["Re: Plans"]
+    s.eq "search: a word only sent, in the sent folder" (← titles { state := "sent", q := q "yes" })
+      ["Re: Plans"]
+    s.eq "search: and unanswered"
+      (← titles { state := "all", direction := some "in", unanswered := true, q := q "plans" })
+      ["Re: Plans"]
+    -- Answers count only if the token may see them: its labels and its time window.
+    let some plans := all.find? (·.data.title == "Plans") | s.check "the root is listed" false
+    let some reply := all.find? (·.data.outgoing) | s.check "the reply is listed" false
+    let lbl ← Db.createLabel db "scoped" "#000000"
+    Db.setLabel db plans.id lbl.id true
+    let byLabel : Scope := { labels := some #[lbl.id] }
+    let seen (scope : Scope) (title : String) : IO (Option Bool × Option Int) := do
+      let ns ← Db.listNotifications db scope { state := "all" }
+      let some n := ns.find? (·.data.title == title) | return (none, none)
+      return (n.answered, n.lastOutgoingAt)
+    s.eq "label scope: a reply outside it does not count" (← seen byLabel "Plans") (some false, none)
+    s.eq "label scope: one notification"
+      ((← Db.getNotification db byLabel plans.id).map (·.lastOutgoingAt)) (some none)
+    s.eq "label scope: unanswered"
+      ((← Db.listNotifications db byLabel { state := "all", unanswered := true }).toList.map
+        (·.data.title)) ["Plans"]
+    Db.setLabel db reply.id lbl.id true
+    s.eq "label scope: a reply inside it counts" (← seen byLabel "Plans") (some true, some at11)
+    s.eq "label scope: one notification, answered"
+      ((← Db.getNotification db byLabel plans.id).map (·.lastOutgoingAt)) (some (some at11))
+    s.eq "label scope: answered is not unanswered"
+      ((← Db.listNotifications db byLabel { state := "all", unanswered := true }).size) 0
+    Db.setLabel db reply.id lbl.id false
+    Db.setLabel db plans.id lbl.id false
+    s.eq "no time scope: the last reply" (← seen Scope.full "Re: Plans") (some false, some at11)
+    s.eq "time scope: a reply before it does not count"
+      (← seen { since := some (at11 + 60) } "Re: Plans") (some false, none)
+    -- A larger history: the older sent message is backfilled, once.
+    let (ctx2, st2) ← imapCtx dbPath transport [("sentHistory", toJson 5)]
+    let n ← Connector.ImapSource.syncFolder ctx2 st2 c "Sent" (outgoing := true)
+    s.eq "backfill: the older sent message" n 1
+    s.eq "backfilled: answered" (← answered "Other") (some true, some 1792406700)
+    s.eq "unanswered after the backfill" (← titles { state := "all", unanswered := true })
+      ["Re: Plans"]
+    s.eq "backfill runs once" (← Connector.ImapSource.syncFolder ctx2 st2 c "Sent" (outgoing := true)) 0
+    -- In a thread: the incoming and outgoing messages.
+    let some root := (← Db.listNotifications db Scope.full { state := "all" }).find?
+      (·.data.title == "Plans") | s.check "the root is listed" false
+    s.eq "thread view"
+      (← titles { state := "all", direction := some "all", thread := root.data.threadKey }).length 3
+    c.logout
+  -- What /api/sources reports.
+  s.eq "sent folder: indexed"
+    ((← sentStateWith dbPath dir "flagged").getObjValAs? String "folder" |>.toOption) (some "Sent")
+  let unflagged ← sentStateWith dbPath dir "unflagged"
+  s.eq "sent folder: found by name" (unflagged.getObjValAs? String "folder" |>.toOption)
+    (some "Sent Items")
+  s.check "found by name: answers known" (Connector.answersKnown unflagged)
+  let none_ ← sentStateWith dbPath dir "none"
+  s.eq "no sent folder: missing" (none_.getObjValAs? String "state" |>.toOption) (some "missing")
+  s.check "missing: answers unknown" (!Connector.answersKnown none_)
+  let refused ← sentStateWith dbPath dir "refused"
+  s.eq "a sent folder that will not open: missing"
+    (refused.getObjValAs? String "state" |>.toOption) (some "missing")
+  s.check "with the server's answer"
+    (((refused.getObjValAs? String "detail").toOption.getD "").startsWith "IMAP EXAMINE failed")
+    refused.compress
+  let configured ← sentStateWith dbPath dir "unflagged" [("sentFolder", "Archive/Sent")]
+  s.eq "sentFolder is a fallback after \\Sent, before the default names"
+    (configured.getObjValAs? String "detail" |>.toOption |>.map (·.startsWith "IMAP EXAMINE failed"))
+    (some true)
+  let off := ({ name := "m", kind := "imap", settings := Json.mkObj [("syncSent", false)] } : SourceConfig)
+  s.eq "syncSent off" ((← Connector.ImapSource.outgoingStatus off db).getObjValAs? String "state"
+    |>.toOption) (some "off")
+  -- Per kind, and how the API shows it.
+  let status (kind : String) (settings : Json) : IO Json := do
+    let some k := Connector.kind? kind | return Json.null
+    k.outgoing { name := "x", kind, settings } db
+  s.check "zulip: answers known" (Connector.answersKnown (← status "zulip" (Json.mkObj [])))
+  s.check "github: answers unknown" (!Connector.answersKnown (← status "github" (Json.mkObj [])))
+  s.check "ingest: unknown by default" (!Connector.answersKnown (← status "ingest" (Json.mkObj [])))
+  s.check "ingest: known with pushesOutgoing"
+    (Connector.answersKnown (← status "ingest" (Json.mkObj [("pushesOutgoing", true)])))
+  s.eq "unknown answers" (Server.unknownAnswers #[("a", Json.mkObj [("state", "indexed")]),
+    ("b", Json.mkObj [("state", "missing")])]) #["b"]
+  let n : Notification := { (default : Notification) with source := "b", answered := some false }
+  s.eq "not answered, where it cannot be known: null" (Server.withAnswers #["b"] n).answered none
+  s.eq "answered stays answered" (Server.withAnswers #["b"] { n with answered := some true }).answered
+    (some true)
+  s.eq "not answered, where it can be known" (Server.withAnswers #["a"] n).answered (some false)
+  IO.FS.removeDirAll tmp
+
+/-! ## Drafts are not mail, against `test/fake_imap.py` -/
+
+/-- Neither the drafts folder nor anything flagged `\Draft` is indexed: as received mail, nor as
+    sent mail that would make a thread answered. -/
+def draftsSyncTests (s : Suite) : IO Unit := do
+  IO.println "drafts are not indexed"
+  let tmp ← IO.FS.createTempDir
+  let dir := tmp / "mail"
+  IO.FS.createDirAll dir
+  mailFile "in1.eml" ["From: Ann <ann@example.org>", "To: me@example.org", "Subject: Plans",
+    "Message-ID: <root@example.org>", "Date: Mon, 19 Oct 2026 10:00:00 +0000", "", "Friday?"] dir
+  mailFile "s1.sent.eml" ["From: Me <me@example.org>", "To: bob@example.org",
+    "Subject: Hello Bob", "Message-ID: <s1@example.org>", "Date: Mon, 19 Oct 2026 10:30:00 +0000",
+    "", "Hi"] dir
+  -- A draft in the drafts folder, not flagged `\Draft`, and one flagged so in the sent folder:
+  -- both replies to the root, which neither may make answered.
+  mailFile "d1.draft.eml" ["From: Me <me@example.org>", "To: ann@example.org",
+    "Subject: Re: Plans", "Message-ID: <d1@example.org>", "In-Reply-To: <root@example.org>",
+    "References: <root@example.org>", "Date: Mon, 19 Oct 2026 11:00:00 +0000", "", "Maybe"] dir
+  mailFile "d2.draft.sent.eml" ["From: Me <me@example.org>", "To: ann@example.org",
+    "Subject: Re: Plans (unfinished)", "Message-ID: <d2@example.org>",
+    "In-Reply-To: <root@example.org>", "References: <root@example.org>",
+    "Date: Mon, 19 Oct 2026 11:30:00 +0000", "", "Perh"] dir
+  Vault.install (← IO.getRandomBytes 32)
+  let dbPath := tmp / "test.sqlite"
+  let db ← Db.connect dbPath
+  Db.migrate db
+  let everything : IO (List (String × Bool)) := do
+    let ns ← Db.listNotifications db Scope.full
+      { state := "all", direction := some "all", sort := "oldest" }
+    return ns.toList.map fun n => (n.data.title, n.data.outgoing)
+  withFakeImapDir dir "flagged" fun transport => do
+    -- The drafts folder is even among `folders`.
+    let (ctx, st) ← imapCtx dbPath transport [("folders", toJson #["INBOX", "Entwürfe"])]
+    let c ← Conn.open (.command transport)
+    c.login (← st.credentials)
+    let listed ← c.list
+    c.logout
+    s.check "the drafts folder, by \\Drafts" (Connector.ImapSource.isDraftsFolder st listed "Entwürfe")
+    s.check "INBOX is not the drafts folder" (!Connector.ImapSource.isDraftsFolder st listed "INBOX")
+    s.eq "drafts folder and sent folder: one way of finding them"
+      ((st.draftsSpec.find? listed), (st.sentSpec.find? listed)) (some "Entwürfe", some "Sent")
+    let worker ← IO.asTask (Connector.ImapSource.run ctx)
+    for _ in [0:100] do
+      if (← everything).length ≥ 2 then break
+      IO.sleep 100
+    -- The other workers have had their time too.
+    IO.sleep 2000
+    ctx.stop.set true
+    discard <| IO.wait worker
+  s.eq "drafts: only what was received and sent" (← everything)
+    [("Plans", false), ("Hello Bob", true)]
+  let some root := (← Db.listNotifications db Scope.full { state := "all" }).find?
+    (·.data.title == "Plans") | s.check "the root is listed" false
+  s.eq "drafts: a reply drafted is not an answer" (root.answered, root.lastOutgoingAt) (some false, none)
+  -- A `sentFolder` naming the drafts folder: not synced as the sent folder either.
+  let wrong ← sentStateWith dbPath dir "none" [("sentFolder", "Entwürfe")]
+  s.eq "sentFolder naming the drafts folder: missing" (wrong.getObjValAs? String "state" |>.toOption)
+    (some "missing")
+  s.check "and why" (((wrong.getObjValAs? String "detail").toOption.getD "").endsWith
+    "is the drafts folder; set 'sentFolder'") wrong.compress
+  IO.FS.removeDirAll tmp
+
 def main : IO UInt32 := do
   let s : Suite := { failures := ← IO.mkRef #[] }
   mimeTests s
@@ -871,11 +1311,15 @@ def main : IO UInt32 := do
   githubTests s
   ruleTests s
   scopeTests s
+  searchTests s
+  searchDbTests s
   cryptoTests s
   vaultTests s
   changeTests s
   oauthTests s
   secondFactorCryptoTests s
+  answeredTests s
+  draftsSyncTests s
   let failures ← s.failures.get
   if failures.isEmpty then
     IO.println "all tests passed"

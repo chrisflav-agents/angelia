@@ -59,6 +59,15 @@ structure Kind where
       (`writeBackRead`); the source's own changes come the other way when it syncs. -/
   setRead : SourceConfig → System.FilePath → Array Db.ReadTarget → Bool → IO Unit :=
     fun _ _ _ _ => pure ()
+  /-- Whether what the account sends is stored, as outgoing notifications, so that a thread can
+      be known to be answered: `{"state": "indexed"}`, or another state with what is known of
+      why not (`/api/sources`). A kind with nothing to answer leaves the default. -/
+  outgoing : SourceConfig → Db.Conn → IO Json :=
+    fun _ _ => pure (Json.mkObj [("state", "unsupported")])
+
+/-- Whether a source's notifications can be known to be answered (`Kind.outgoing`). -/
+def answersKnown (status : Json) : Bool :=
+  (status.getObjValAs? String "state").toOption == some "indexed"
 
 /-- An `ingest` source's events carry their canonical fields under `notification`, already
     normalised by the program that sent them. -/
@@ -75,13 +84,20 @@ def kinds : Array Kind := #[
     canSend := ImapSource.canSend, send := ImapSource.send, replyDraft := ImapSource.replyDraft
     checkDraft := ImapSource.checkDraft, setRead := ImapSource.setRead
     canDraft := fun _ => true, saveDraft := ImapSource.saveDraft
-    deleteDraft := fun s db d => ImapSource.deleteDraft s db d.messageId d.folder },
+    deleteDraft := fun s db d => ImapSource.deleteDraft s db d.messageId d.folder,
+    outgoing := ImapSource.outgoingStatus },
   { name := "github", normalize := GitHub.normalize, run := some GitHub.run
     setRead := GitHub.setRead },
   { name := "zulip", normalize := Zulip.normalize, run := some Zulip.run, canSend := Zulip.canSend
     send := Zulip.send, replyDraft := Zulip.replyDraft, checkDraft := Zulip.checkDraft
-    setRead := Zulip.setRead },
-  { name := "ingest", normalize := normalizeIngest, run := none }]
+    setRead := Zulip.setRead
+    -- Every message is fetched, the account's own too.
+    outgoing := fun _ _ => pure (Json.mkObj [("state", "indexed")]) },
+  { name := "ingest", normalize := normalizeIngest, run := none
+    -- What the program pushing to it says: whether it pushes what is sent, too.
+    outgoing := fun s _ => pure (Json.mkObj [("state",
+      if (s.settings.getObjValAs? Bool "pushesOutgoing").toOption.getD false then "indexed"
+      else "unsupported")]) }]
 
 def kind? (name : String) : Option Kind := kinds.find? (·.name == name)
 

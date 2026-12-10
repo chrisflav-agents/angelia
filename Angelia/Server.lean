@@ -27,6 +27,15 @@ When second factors are registered, a sign-in takes the password and then a tap 
 key or a code from an authenticator app (see `Angelia.SecondFactor`); registering or removing
 one takes the password again, so a stolen session cookie cannot swap in its own.
 
+## Answered threads
+
+Every notification says whether it was answered (`answered`): whether something was sent in its
+thread, from the same source, at or after it; `lastOutgoingAt` is when the thread's latest
+outgoing message was sent. `null` where that cannot be known -- a source that does not store what
+is sent (`outgoing` in `/api/sources`: an IMAP account whose sent folder is `missing` or `off`,
+GitHub). What was sent (`direction: "out"`) is listed only when asked for (`direction=out` or
+`all`), so a client polling for new mail sees only what came in. See `docs/answered.md`.
+
 With an unlock key configured the server unlocks itself at start (see `Angelia.Vault`).
 Otherwise, or until the first sign-in with an existing database takes the key up, it is locked:
 the first sign-in unwraps the database key and starts the sources, and everything else answers
@@ -364,6 +373,34 @@ def logout (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
 
 /-! ## Handlers -/
 
+/-- Whether each configured source stores what is sent (`Connector.Kind.outgoing`). -/
+def outgoingStatuses (ctx : AppContext) : ApiM (Array (String × Json)) :=
+  ctx.dbM fun db => ctx.config.sources.mapM fun s => do
+    let some k := Connector.kind? s.kind | return (s.name, Json.mkObj [("state", "unsupported")])
+    return (s.name, ← k.outgoing s db)
+
+/-- Sources whose notifications cannot be known to be answered. -/
+def unknownAnswers (statuses : Array (String × Json)) : Array String :=
+  statuses.filterMap fun (n, st) => if Connector.answersKnown st then none else some n
+
+/-- Not answered, from a source that cannot tell, is unknown: `answered` is `null`. -/
+def withAnswers (unknown : Array String) (n : Notification) : Notification :=
+  if unknown.contains n.source && n.answered == some false then { n with answered := none }
+  else n
+
+/-- A time in a query: Unix seconds, a day (`2026-12-05`, its start in UTC), or an ISO 8601
+    timestamp (`2026-12-05T08:00:00+01:00`). -/
+def parseTime (s : String) : Option Int :=
+  s.toInt? <|> parseIso8601 s <|> parseIso8601 (s ++ "T00:00:00Z")
+
+/-- `GET /api/notifications`: a page of notifications, newest first, and the cursor of the next
+    one (`next`, passed back as `before`). Filters, all optional and combinable: `state` (`inbox`,
+    `unread`, `sent`, `archived`, `starred`, `all`), `direction` (`in`, the default -- or `out`
+    with `state=sent` --, `out`, `all`), `unanswered=1` (received and not answered, from sources
+    that can tell), `source`, `kind`, `label`, `thread`, `since` and `until` (see `parseTime`;
+    `until` is exclusive), `author` and `q` (a text search, see `Angelia.Search` for the syntax;
+    a query it cannot read is a 400). Also `sort` (`newest`, `oldest`, `arrived`), `limit` (at
+    most 500) and `preview=1`. -/
 def listNotifications (ctx : AppContext) (scope : Scope) (r : Req) : ApiM ApiResponse := do
   let num (k : String) : ApiM (Option Int) := match r.query k with
     | some v => if v.isEmpty then pure none else some <$> parseId v
@@ -378,13 +415,32 @@ def listNotifications (ctx : AppContext) (scope : Scope) (r : Req) : ApiM ApiRes
   let sort := (nonEmpty "sort").getD "newest"
   if !["newest", "oldest", "arrived"].contains sort then
     fail (.badRequest "'sort' is one of newest, oldest, arrived")
+  let state := (nonEmpty "state").getD "inbox"
+  -- What was sent is shown only when asked for, or in the sent folder.
+  let direction := (nonEmpty "direction").getD (if state == "sent" then "out" else "in")
+  if !["in", "out", "all"].contains direction then
+    fail (.badRequest "'direction' is one of in, out, all")
+  let unanswered := ["1", "true"].contains ((r.query "unanswered").getD "")
+  let unknown := unknownAnswers (← outgoingStatuses ctx)
+  let search (k : String) : ApiM (Option Search.Query) := match nonEmpty k with
+    | none => pure none
+    | some v => match Search.parse v with
+      | .ok q => pure (some q)
+      | .error e => fail (.badRequest s!"'{k}': {e}")
+  let time (k : String) : ApiM (Option Int) := match nonEmpty k with
+    | none => pure none
+    | some v => match parseTime v with
+      | some t => pure (some t)
+      | none => fail (.badRequest s!"'{k}' is Unix seconds, a date or an ISO 8601 time")
   let f : Db.Filter := {
-    q := nonEmpty "q", source := nonEmpty "source", thread := nonEmpty "thread"
-    label := ← num "label", before, sort
-    state := (nonEmpty "state").getD "inbox"
+    q := ← search "q", author := ← search "author", kind := nonEmpty "kind"
+    since := ← time "since", «until» := ← time "until"
+    source := nonEmpty "source", thread := nonEmpty "thread"
+    label := ← num "label", before, sort, state, direction, unanswered
+    unknownAnswers := unknown
     limit := ((← num "limit").map Int.toNat).getD 100
     preview := ["1", "true"].contains ((r.query "preview").getD "") }
-  let ns ← ctx.dbM (Db.listNotifications · scope f)
+  let ns := (← ctx.dbM (Db.listNotifications · scope f)).map (withAnswers unknown)
   ok (Json.mkObj [("notifications", toJson ns),
     ("next", toJson (if ns.size < f.limit then none
       else ns.back?.map fun n => s!"{n.time}.{n.id}"))])
@@ -397,7 +453,7 @@ def visible (ctx : AppContext) (scope : Scope) (id : Int) : ApiM Notification :=
 
 def getNotification (ctx : AppContext) (scope : Scope) (id : Int) (withRaw : Bool) :
     ApiM ApiResponse := do
-  let n ← visible ctx scope id
+  let n := withAnswers (unknownAnswers (← outgoingStatuses ctx)) (← visible ctx scope id)
   let raw ← if withRaw then ctx.dbM (Db.rawPayload · id) else pure none
   ok ((toJson n).setObjVal! "raw" (toJson raw))
 
@@ -483,11 +539,14 @@ def sources (ctx : AppContext) (scope : Scope) : ApiM ApiResponse := do
     | .arr hs => pure (hs.filter fun h =>
         scope.allowsSource ((h.getObjValAs? String "source").toOption.getD ""))
     | _ => pure #[]
+  let outgoing ← outgoingStatuses ctx
   ok (Json.mkObj [
     ("configured", toJson ((ctx.config.sources.filter (scope.allowsSource ·.name)).map fun s =>
+      let st := ((outgoing.find? (·.1 == s.name)).map (·.2)).getD Json.null
       Json.mkObj [("name", s.name), ("kind", s.kind), ("enabled", s.enabled),
         ("canSend", ((Connector.kind? s.kind).map (·.canSend s)).getD false),
-        ("canDraft", ((Connector.kind? s.kind).map (·.canDraft s)).getD false)])),
+        ("canDraft", ((Connector.kind? s.kind).map (·.canDraft s)).getD false),
+        ("outgoing", st), ("answersKnown", Connector.answersKnown st)])),
     ("health", toJson health)])
 
 /-- `POST /api/tokens` body: `{"name": ..., "scope": {"sources": [...]|null,

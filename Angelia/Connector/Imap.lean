@@ -44,8 +44,16 @@ counts as read in both; mail stored before refs existed gets them from its `Mess
 ## Sent mail, and sending
 
 The sent folder is watched too (`syncSent`, on by default): the mailbox the server flags `\Sent`
-(RFC 6154), or `sentFolder` by name. What it holds is stored as *outgoing* -- out of the inbox,
-in its conversation -- so what was sent from any mail program shows.
+(RFC 6154), else `sentFolder` by name, else the first of `sentFolderNames` (`Sent`, `Sent Items`,
+`Gesendete Elemente`, ...; see `defaultSentFolderNames`) the server has. What it holds is stored
+as *outgoing* -- out of the inbox, in its conversation (threaded by `References` / `In-Reply-To`
+like everything else) -- so what was sent from any mail program shows, and a thread is known to
+be answered (`Db.answeredAt`). Its newest `sentHistory` (1000) messages are stored on the first
+sync, and once for a sent folder synced before with fewer, then everything new. Whether the
+sent folder could be found and opened is recorded (`outgoingStatus`) and shown in
+`/api/sources`: a tenant that does not let IMAP at it is `missing`, so its threads' answers are
+unknown rather than "not answered". It is looked for again every six hours, and one that would
+not open tried again every hour.
 
 With `smtp` settings a source can send, replies and new messages alike (`send`): by SMTP
 submission, from `address` (default: the username) as `displayName`, then into the sent folder
@@ -62,9 +70,11 @@ Any IMAP source can keep drafts, with or without `smtp` (`saveDraft`): the messa
 it would be sent, `Bcc` included, and stored with `APPEND` in the drafts folder, flagged `\Draft`
 (and `\Seen`), for a mail program to finish and send. Nothing is sent. The drafts folder is the
 mailbox the server flags `\Drafts` (RFC 6154); for a server that flags none, `draftsFolder` names
-it (default: a mailbox called `Drafts`). `deleteDraft` removes one again, found by its
-`Message-ID` among the messages flagged `\Draft`, so it never touches anything else: it flags it
-`\Deleted` and expunges just it with `UID EXPUNGE`. A server without UIDPLUS (RFC 4315) has only
+it (else a mailbox called `Drafts`) -- found as the sent folder is (`SpecialFolder`). Drafts are
+not mail received or sent: the drafts folder is never synced, even if among `folders` or named
+by `sentFolder`, nor is anything flagged `\Draft`, wherever it is. `deleteDraft` removes one
+again, found by its `Message-ID` among the messages flagged `\Draft`, so it never touches anything
+else: it flags it `\Deleted` and expunges just it with `UID EXPUNGE`. A server without UIDPLUS (RFC 4315) has only
 `EXPUNGE`, which would also remove whatever else the user's mail program had flagged `\Deleted`
 and kept there; on such a server the draft is only flagged, and the user's mail program removes it
 when it next expunges the folder.
@@ -86,6 +96,11 @@ structure Smtp where
       that does it itself (Gmail, Microsoft 365), which would otherwise keep two. -/
   saveSent : Bool
 
+/-- What sent folders are called where the server does not say (`\Sent`): Dovecot's, Gmail's,
+    Exchange's and Thunderbird's defaults, and the German ones. -/
+def defaultSentFolderNames : Array String := #["Sent", "Sent Items", "Sent Messages", "Sent Mail",
+  "INBOX.Sent", "INBOX/Sent", "Gesendet", "Gesendete Elemente", "Gesendete Objekte"]
+
 structure Settings where
   transport : Transport
   username : String
@@ -100,6 +115,11 @@ structure Settings where
   syncSent : Bool
   /-- The sent folder by name, for a server that flags none `\Sent`. -/
   sentFolder : Option String
+  /-- Names tried after that, for the sent folder, if the server has a mailbox by one. -/
+  sentFolderNames : Array String
+  /-- How many of the newest messages in the sent folder are stored: on its first sync, and
+      once for a sent folder synced before with fewer (`backfillHistory`). -/
+  sentHistory : Nat
   /-- The drafts folder by name, for a server that flags none `\Drafts`. -/
   draftsFolder : Option String
   smtp : Option Smtp
@@ -196,6 +216,8 @@ def Settings.load (source : String) (dbPath : System.FilePath) (j : Json)
     folders := get "folders" #["INBOX"]
     syncSent := get "syncSent" true
     sentFolder := (j.getObjValAs? String "sentFolder").toOption
+    sentFolderNames := get "sentFolderNames" defaultSentFolderNames
+    sentHistory := get "sentHistory" 1000
     draftsFolder := (j.getObjValAs? String "draftsFolder").toOption
     readSync := get "readSync" true
     initialSync := get "initialSync" 50
@@ -358,6 +380,46 @@ def syncSeen (ctx : ConnectorCtx) (c : Conn) (folder : String) (uidValidity last
       (← Db.setReadByRefs ctx.db ctx.name unseen false pending)
   if !changed.isEmpty then bumpChanges (some changed)
 
+/-- Fetch these messages (UIDs, in order) and ingest them, in batches (see `batchBytes`), calling
+    `after` with the last UID of each batch once it is stored. Returns the number of new events. -/
+def fetchInto (ctx : ConnectorCtx) (s : Settings) (c : Conn) (folder : String) (uidValidity : Nat)
+    (outgoing : Bool) (msgs : Array (Nat × Nat)) (after : Nat → Nat → IO Unit) : IO Nat := do
+  let batches := planBatches msgs batchMessages batchBytes s.maxBytes
+  let mut fresh := 0
+  let mut done := 0
+  for batch in batches do
+    if ← ctx.stopping then return fresh
+    let fetched ← c.fetch (uidSet batch) true s.maxBytes
+    -- A draft (`\Draft`), wherever a mail program keeps it, is neither received nor sent.
+    let fetched := fetched.filter fun f => !f.flags.any (·.toLower == "\\draft")
+    let events := fetched.map (toRawEvent folder uidValidity s.maxBytes outgoing)
+    fresh := fresh + (← ctx.ingest events)
+    done := done + batch.size
+    after batch.back! done
+    if batches.size > 1 then
+      ctx.log s!"{folder}: {done} of {msgs.size} fetched"
+      ctx.health "ok" (some s!"{folder}: syncing, {done} of {msgs.size}")
+  return fresh
+
+/-- Store what is missing of the newest `history` messages up to `lastUid`: for a folder synced
+    before with a smaller window -- the sent folder, whose history says which threads were
+    answered. What is stored is known by its refs; a message stored before refs were, and not
+    given them since (`backfillRefs`, with `readSync`), is fetched again and deduplicated. -/
+def backfillHistory (ctx : ConnectorCtx) (s : Settings) (c : Conn) (folder : String)
+    (mb : Conn.Mailbox) (outgoing : Bool) (history lastUid : Nat) : IO Nat := do
+  if mb.exists_ == 0 || history == 0 then return 0
+  let start := if mb.exists_ > history then mb.exists_ - history + 1 else 1
+  let listed := (← c.fetchSizes s!"{start}:*" false).filter fun f => f.uid.getD 0 ≤ lastUid
+  let refs := listed.filterMap fun f => f.uid.map (refOf folder mb.uidValidity ·)
+  let known := (← Db.knownRefs ctx.db ctx.name refs).foldl (·.insert ·) ({} : Std.HashSet String)
+  let missing := listed.filter fun f => match f.uid with
+    | some u => !known.contains (refOf folder mb.uidValidity u)
+    | none => false
+  let msgs := (missing.filterMap fun f => f.uid.map (·, f.size.getD s.maxBytes)).qsort (·.1 < ·.1)
+  if msgs.isEmpty then return 0
+  ctx.log s!"{folder}: backfilling {msgs.size} older messages"
+  fetchInto ctx s c folder mb.uidValidity outgoing msgs fun _ _ => pure ()
+
 /-- Fetch everything above the cursor and ingest it, in batches (see `batchBytes`), the cursor
     moving past each batch once it is stored. So a first sync of thousands of messages takes a
     bounded amount of memory, and one interrupted halfway -- the connection dropped, the server
@@ -374,6 +436,10 @@ def syncFolder (ctx : ConnectorCtx) (s : Settings) (c : Conn) (folder : String)
   -- Whether the folder's stored mail has its refs (`backfillRefs`).
   let mut refsDone := known.isSome &&
     (cursor.bind (·.getObjValAs? Bool "refs" |>.toOption)).getD false
+  -- How many of the newest messages are stored: the window of the first sync, or of a backfill.
+  let history := if outgoing then s.sentHistory else s.initialSync
+  let mut historyDone := if known.isSome && outgoing then
+    (cursor.bind (·.getObjValAs? Nat "history" |>.toOption)).getD 0 else history
   let listed ← match known with
     | some lastUid =>
       -- `n:*` always includes the highest UID, even when it is below `n`; drop what we have.
@@ -381,39 +447,35 @@ def syncFolder (ctx : ConnectorCtx) (s : Settings) (c : Conn) (folder : String)
       pure (fs.filter fun f => f.uid.getD 0 > lastUid)
     | none =>
       if cursor.isSome then ctx.log s!"{folder}: UIDVALIDITY changed, resynchronising"
-      if mb.exists_ == 0 || s.initialSync == 0 then pure #[]
+      if mb.exists_ == 0 || history == 0 then pure #[]
       else
-        let start := if mb.exists_ > s.initialSync then mb.exists_ - s.initialSync + 1 else 1
+        let start := if mb.exists_ > history then mb.exists_ - history + 1 else 1
         c.fetchSizes s!"{start}:*" false
   let msgs := (listed.filterMap fun f => f.uid.map (·, f.size.getD s.maxBytes)).qsort (·.1 < ·.1)
-  let batches := planBatches msgs batchMessages batchBytes s.maxBytes
-  let cursorAt (lastUid : Nat) (refs : Bool) :=
+  let cursorAt (lastUid : Nat) (refs : Bool) (history : Nat) :=
     ctx.setCursor folder (Json.mkObj [("uidValidity", mb.uidValidity), ("lastUid", lastUid),
-      ("refs", refs)])
-  if batches.isEmpty && known.isNone then cursorAt 0 refsDone
-  let mut fresh := 0
-  let mut done := 0
-  let mut last := known.getD 0
-  for batch in batches do
+      ("refs", refs), ("history", history)])
+  if msgs.isEmpty && known.isNone then cursorAt 0 refsDone historyDone
+  let lastRef ← IO.mkRef (known.getD 0)
+  -- Past the whole batch, a message expunged meanwhile included; and only once the batch is
+  -- committed, so a crash in between re-fetches it, which the dedupe absorbs.
+  let mut fresh ← fetchInto ctx s c folder mb.uidValidity outgoing msgs fun last _ => do
+    lastRef.set last
+    cursorAt last refsDone historyDone
+  if ← ctx.stopping then return fresh
+  let last ← lastRef.get
+  if historyDone < history then
+    fresh := fresh + (← backfillHistory ctx s c folder mb outgoing history last)
     if ← ctx.stopping then return fresh
-    let fetched ← c.fetch (uidSet batch) true s.maxBytes
-    let events := fetched.map (toRawEvent folder mb.uidValidity s.maxBytes outgoing)
-    fresh := fresh + (← ctx.ingest events)
-    -- Past the whole batch, a message expunged meanwhile included; and only once the batch is
-    -- committed, so a crash in between re-fetches it, which the dedupe absorbs.
-    last := batch.back!
-    cursorAt last refsDone
-    done := done + batch.size
-    if batches.size > 1 then
-      ctx.log s!"{folder}: {done} of {msgs.size} fetched"
-      ctx.health "ok" (some s!"{folder}: syncing, {done} of {msgs.size}")
+    historyDone := history
+    cursorAt last refsDone historyDone
   if s.readSync then
     let first := !refsDone
     if first then backfillRefs ctx c folder mb
     syncSeen ctx c folder mb.uidValidity last (union := first) (pull := !outgoing)
     if first then
       refsDone := true
-      cursorAt last refsDone
+      cursorAt last refsDone historyDone
   return fresh
 
 /-- Arrange for `IDLE` to end after `minutes`, and for the connection to be killed if the server
@@ -439,15 +501,61 @@ def idleWatchdog (ctx : ConnectorCtx) (c : Conn) (generation : IO.Ref Nat) (minu
       c.close
 
 /-- What a worker watches: a folder by name, or the account's sent folder, whatever the server
-    calls it (`sentFolder`, else the mailbox it flags `\Sent`), looked up on every connect. -/
+    calls it (`sentFolderOf`), looked up on every connect. -/
 inductive Target where
   | folder (name : String)
   | sent
 
-/-- The sent folder's name, if the account has one. -/
-def sentFolderOf (s : Settings) (c : Conn) : IO (Option String) := do
-  if let some f := s.sentFolder then return some f
-  return sentMailbox? (← c.list)
+/-- A folder with a special use (RFC 6154), as it is looked for: the mailbox the server flags
+    `attr`, else the one set by name (`configured`), else the first of `names` the server has --
+    by any case, as the server spells it. The sent and the drafts folder are found so. -/
+structure SpecialFolder where
+  attr : String
+  configured : Option String
+  names : Array String
+
+/-- The folder, from the server's `LIST` (`Conn.list`). -/
+def SpecialFolder.find? (f : SpecialFolder) (listed : Array (List String × String)) :
+    Option String :=
+  specialUseMailbox? f.attr listed <|> f.configured <|> f.names.findSome? fun n =>
+    listed.findSome? fun (_, m) => if m.toLower == n.toLower then some m else none
+
+/-- The sent folder: flagged `\Sent`, else `sentFolder`, else the first of `sentFolderNames`. -/
+def Settings.sentSpec (s : Settings) : SpecialFolder :=
+  { attr := "\\Sent", configured := s.sentFolder, names := s.sentFolderNames }
+
+/-- The drafts folder: flagged `\Drafts`, else `draftsFolder`, else one called `Drafts`. -/
+def Settings.draftsSpec (s : Settings) : SpecialFolder :=
+  { attr := "\\Drafts", configured := s.draftsFolder, names := #["Drafts"] }
+
+/-- The sent folder's name, if the account has one (`Settings.sentSpec`). -/
+def sentFolderOf (s : Settings) (c : Conn) : IO (Option String) :=
+  return s.sentSpec.find? (← c.list)
+
+/-- Whether a folder is the drafts folder: never synced, since what is in it is not mail anyone
+    received or sent, but drafts -- this API's own (`saveDraft`) among them. -/
+def isDraftsFolder (s : Settings) (listed : Array (List String × String)) (folder : String) :
+    Bool :=
+  (s.draftsSpec.find? listed).any (·.toLower == folder.toLower)
+
+/-- The cursor key the sent folder's state is kept under (`outgoingStatus`). Not a mailbox name
+    any server would have, which is what the other cursors are keyed by. -/
+def sentStatusKey : String := ":sent-folder"
+
+/-- Record whether the sent folder can be synced: `indexed` with its name, or `missing` with why. -/
+def recordSent (ctx : ConnectorCtx) (folder : Option String) (detail : Option String := none) :
+    IO Unit := do
+  let state := if detail.isNone && folder.isSome then "indexed" else "missing"
+  ctx.setCursor sentStatusKey (Json.mkObj [("state", state), ("folder", toJson folder),
+    ("detail", toJson detail), ("checkedAt", ← nowSeconds)])
+
+/-- Whether what the account sends is stored, for `/api/sources`: `off` (`syncSent` is), `pending`
+    (not looked yet), or as last recorded (`recordSent`). Without it, no thread can be known to
+    be answered unless the reply was sent from here. -/
+def outgoingStatus (source : SourceConfig) (db : Db.Conn) : IO Json := do
+  if !((source.settings.getObjValAs? Bool "syncSent").toOption.getD true) then
+    return Json.mkObj [("state", "off")]
+  return (← Db.getCursor db source.name sentStatusKey).getD (Json.mkObj [("state", "pending")])
 
 /-- One connection's lifetime: connect, then sync and wait for changes until something fails. -/
 partial def session (ctx : ConnectorCtx) (s : Settings) (target : Target) : IO Unit := do
@@ -456,16 +564,43 @@ partial def session (ctx : ConnectorCtx) (s : Settings) (target : Target) : IO U
   let c ← Conn.open s.transport
   try
     c.login (← s.credentials)
-    let folder ← match target with
-      | .folder f => pure (some f)
-      | .sent => sentFolderOf s c
+    let listed ← c.list
+    let folder := match target with
+      | .folder f => some f
+      | .sent => s.sentSpec.find? listed
+    -- The drafts folder is not synced, as received mail nor as sent: looked at again in a while,
+    -- in case the server's folders change.
+    if let some f := folder.filter (isDraftsFolder s listed) then
+      if target matches .sent then
+        recordSent ctx folder (some s!"'{f}' is the drafts folder; set 'sentFolder'")
+      else
+        ctx.log s!"{f}: the drafts folder, not synced"
+        ctx.health "ok" (some s!"{f}: the drafts folder, not synced")
+      c.logout
+      discard <| ctx.sleep (6 * 3600)
+      return
     -- No sent folder, or one already watched as an ordinary folder: nothing to do here. Asked
     -- again in a while, since a mail program may create one.
     let some folder := folder.filter (fun f => !(target matches .sent) || !s.folders.contains f)
-      | c.logout
+      | recordSent ctx folder (some (match folder with
+          | some f => s!"'{f}' is in 'folders', so what is in it is stored as received"
+          | none => "the server flags no mailbox \\Sent and has none of 'sentFolderNames'; \
+              set 'sentFolder'"))
+        c.logout
         discard <| ctx.sleep (6 * 3600)
         return
     let outgoing := target matches .sent
+    -- A sent folder the server will not open (a tenant's policy, a wrong `sentFolder`) is
+    -- recorded as missing, and tried again in an hour; a connection failing is not that.
+    if outgoing then
+      try discard <| c.examine folder
+      catch e =>
+        if !(toString e).startsWith "IMAP EXAMINE failed" then throw e
+        recordSent ctx (some folder) (some (toString e))
+        c.logout
+        discard <| ctx.sleep 3600
+        return
+      recordSent ctx (some folder)
     let canIdle ← c.hasCap "IDLE"
     let generation ← IO.mkRef 0
     let rec loop : IO Unit := do
@@ -554,13 +689,9 @@ def checkDraft (d : Draft) : Except String Unit := do
 
 /-! ## Drafts -/
 
-/-- The drafts folder: the mailbox the server flags `\Drafts`, else `draftsFolder`, else one
-    called `Drafts`; `none` if the account has none of these. -/
-def draftsFolderOf (s : Settings) (c : Conn) : IO (Option String) := do
-  let listed ← c.list
-  if let some f := draftsMailbox? listed then return some f
-  let name := s.draftsFolder.getD "Drafts"
-  return listed.findSome? fun (_, n) => if n.toLower == name.toLower then some n else none
+/-- The drafts folder (`Settings.draftsSpec`); `none` if the account has none. -/
+def draftsFolderOf (s : Settings) (c : Conn) : IO (Option String) :=
+  return s.draftsSpec.find? (← c.list)
 
 /-- Store a draft in the account's drafts folder, flagged `\Draft`, never sending it: in reply to
     the message whose raw payload is given, if one is (`In-Reply-To`, `References`). Returns its

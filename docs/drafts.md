@@ -98,8 +98,15 @@ What is listed is kept in the database, encrypted like everything else there.
 ## The drafts folder
 
 The mailbox the server flags `\Drafts` (RFC 6154 SPECIAL-USE). For a server that flags none,
-the source's `draftsFolder` setting names it (default: a mailbox called `Drafts`); with neither,
-storing a draft fails with `502`. The draft is appended with the flags `\Draft \Seen`.
+the source's `draftsFolder` setting names it; failing that, a mailbox called `Drafts` (in any
+case) is used, and with none of these, storing a draft fails with `502`. It is found the same way
+as the sent folder (`\Sent`, then `sentFolder`, then `sentFolderNames`; see
+[answered.md](answered.md)). The draft is appended with the flags `\Draft \Seen`.
+
+Drafts are never indexed as notifications, incoming or outgoing: the drafts folder is not synced
+even when it is among `folders` (its worker logs that it skips it), a `sentFolder` naming it is
+reported as `missing` in `/api/sources`, and a message flagged `\Draft` is skipped in whatever
+folder it is synced from. So a drafted reply never makes a thread `answered`.
 
 Deleting flags the draft `\Deleted` and expunges just it with `UID EXPUNGE`, where the server
 has UIDPLUS (RFC 4315). A server without UIDPLUS has only a plain `EXPUNGE`, which removes

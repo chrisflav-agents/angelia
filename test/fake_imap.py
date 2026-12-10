@@ -3,14 +3,21 @@
 
 Serves the ``*.eml`` files in a directory as INBOX, in name order, and notices new files while
 running: a client in IDLE gets ``* n EXISTS`` within a fraction of a second. A second folder,
-``Sent``, flagged ``\\Sent``, starts empty and takes what is APPENDed to it, with its flags; so
-does a drafts folder, ``Entwürfe`` flagged ``\\Drafts`` -- or, given ``unflagged-drafts``, a
-``Brouillons`` that is not flagged. ``UID SEARCH`` takes ``DRAFT`` and ``HEADER <name> <value>``,
-and ``UID EXPUNGE`` / ``EXPUNGE`` remove what is flagged ``\\Deleted``; given ``no-uidplus``, the
-server does not announce UIDPLUS and refuses ``UID EXPUNGE``, as servers without it do. Plain TCP;
-point the connector at it with ``"transport": ["nc", "127.0.0.1", "<port>"]``.
+``Sent``, flagged ``\\Sent``, takes what is APPENDed to it, with its flags, and serves the
+``*.sent.eml`` files of the directory (``*.draft.sent.eml`` flagged ``\\Draft``, as a mail
+program might leave one). So does a drafts folder, ``Entwürfe`` flagged ``\\Drafts`` -- or, given
+``unflagged-drafts``, a ``Brouillons`` that is not flagged --, serving the ``*.draft.eml`` files
+(not flagged ``\\Draft``, as some mail programs keep drafts). ``UID SEARCH`` takes ``DRAFT`` and
+``HEADER <name> <value>``, and ``UID EXPUNGE`` / ``EXPUNGE`` remove what is flagged ``\\Deleted``;
+given ``no-uidplus``, the server does not announce UIDPLUS and refuses ``UID EXPUNGE``, as servers
+without it do. Plain TCP; point the connector at it with
+``"transport": ["nc", "127.0.0.1", "<port>"]``.
 
-    fake_imap.py MAILDIR [PORT] [unflagged-drafts] [no-uidplus]
+    fake_imap.py MAILDIR [PORT] [SENT] [unflagged-drafts] [no-uidplus]
+
+``SENT`` says what the sent folder is like: ``flagged`` (the default), ``unflagged`` (called
+``Sent Items``, without ``\\Sent``), ``refused`` (flagged, but it cannot be opened, as in some
+Microsoft 365 tenants), or ``none``. The options after ``PORT`` may come in any order.
 
 Accepts any credentials. Implements only what the connector sends.
 """
@@ -25,15 +32,22 @@ import time
 
 MAILDIR = sys.argv[1]
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 11143
+OPTIONS = sys.argv[3:]
+SENT = next((o for o in OPTIONS if o in ("flagged", "unflagged", "refused", "none")), "flagged")
+SENT_NAME = "Sent Items" if SENT == "unflagged" else "Sent"
 
 lock = threading.Lock()
 # Folder name -> (UIDVALIDITY, attributes, [(uid, bytes)]).
-folders = {"INBOX": (1234, "", []), "Sent": (5678, " \\Sent", [])}  # messages: [uid, bytes, flags]
-if "unflagged-drafts" in sys.argv[3:]:
-    folders["Brouillons"] = (91, "", [])
+folders = {"INBOX": (1234, "", [])}  # messages: [uid, bytes, flags]
+if SENT != "none":
+    folders[SENT_NAME] = (5678, "" if SENT == "unflagged" else " \\Sent", [])
+if "unflagged-drafts" in OPTIONS:
+    DRAFTS_NAME = "Brouillons"
+    folders[DRAFTS_NAME] = (91, "", [])
 else:
-    folders["Entw&APw-rfe"] = (90, " \\Drafts", [])  # "Entwürfe", modified UTF-7 on the wire
-UIDPLUS = "no-uidplus" not in sys.argv[3:]
+    DRAFTS_NAME = "Entw&APw-rfe"  # "Entwürfe", modified UTF-7 on the wire
+    folders[DRAFTS_NAME] = (90, " \\Drafts", [])
+UIDPLUS = "no-uidplus" not in OPTIONS
 CAPS = b"IMAP4rev1 IDLE" + (b" UIDPLUS" if UIDPLUS else b"") + b" AUTH=PLAIN"
 seen_files = set()
 idlers = {}  # handler -> folder it is idling on
@@ -54,7 +68,17 @@ def scan():
         if name.endswith(".eml") and name not in seen_files:
             seen_files.add(name)
             with open(os.path.join(MAILDIR, name), "rb") as f:
-                add("INBOX", f.read().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+                data = f.read().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+            if name.endswith(".draft.sent.eml"):
+                if SENT_NAME in folders:
+                    add(SENT_NAME, data, ["\\Draft"])
+            elif name.endswith(".sent.eml"):
+                if SENT_NAME in folders:
+                    add(SENT_NAME, data)
+            elif name.endswith(".draft.eml"):
+                add(DRAFTS_NAME, data)
+            else:
+                add("INBOX", data)
 
 
 def watcher():
@@ -113,7 +137,7 @@ class Handler(socketserver.StreamRequestHandler):
                     self.send(f'* LIST (\\HasNoChildren{attrs}) "/" "{name}"\r\n'.encode())
             elif cmd in ("EXAMINE", "SELECT"):
                 selected = mailbox(args)
-                if selected not in folders:
+                if selected not in folders or (SENT == "refused" and selected == SENT_NAME):
                     self.send(f"{tag} NO no such mailbox\r\n".encode())
                     continue
                 with lock:
