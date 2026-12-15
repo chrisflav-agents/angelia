@@ -670,20 +670,6 @@ def sendAndStore (ctx : AppContext) (source : SourceConfig) (kind : Connector.Ki
   -- Sent, but what was sent did not normalise: not the sender's problem.
   | none => ok (Json.mkObj [("sent", true)])
 
-/-- `POST /api/notifications/<id>/reply`: the prefilled reply (`"all": true` for everyone), with
-    whatever the body gives instead -- usually just `body`. -/
-def reply (ctx : AppContext) (scope : Scope) (id : Int) (r : Req) : ApiM ApiResponse := do
-  let j ← parseJson r.body
-  let all := ((← field? j "all") : Option Bool).getD false
-  let (_, source, kind, payload) ← replyContext ctx scope id
-  let base := (kind.replyDraft source payload all).getD {}
-  sendAndStore ctx source kind (← draftFrom j base) (some payload)
-
-/-- `POST /api/sources/<name>/messages`: a new message, `{"to", "cc", "bcc", "subject", "body"}`. -/
-def compose (ctx : AppContext) (scope : Scope) (name : String) (r : Req) : ApiM ApiResponse := do
-  let (source, kind) ← sendingSource ctx scope name
-  sendAndStore ctx source kind (← draftFrom (← parseJson r.body)) none
-
 /-! ## Drafts
 
 Kept apart from sending, so that a client -- or a proxy in front of angelia, such as kleis -- can
@@ -771,6 +757,22 @@ def attachmentsFrom (config : Config) (files : Array Json) :
     out := out.push { filename, contentType, data := Mail.base64Decode content }
   pure out
 
+/-- Store a draft in the source and list it as stored through the API, by `owner`. -/
+def storeInSource (ctx : AppContext) (owner : Db.DraftOwner) (source : SourceConfig)
+    (kind : Connector.Kind) (d : Draft) (attachments : Array Mail.OutgoingAttachment)
+    (original : Option Json) (inReplyTo : Option Int) : ApiM Db.ApiDraft := do
+  -- Not under the database lock: talking to a mail server takes seconds.
+  let saved ← match ← liftIO ((kind.saveDraft source ctx.config.dbPath d attachments original).toBaseIO) with
+    | .ok saved => pure saved
+    | .error e => fail (.badGateway s!"draft not stored: {e}")
+  let content := (toJson saved).mergeObj (Json.mkObj [
+    ("to", toJson d.to), ("cc", toJson d.cc), ("bcc", toJson d.bcc), ("subject", d.subject),
+    ("inReplyTo", toJson inReplyTo), ("attachments", toJson (attachments.map (·.filename)))])
+  let tokenId := match owner with
+    | .token t => some t
+    | .anyone => none
+  ctx.dbM (Db.addDraft · source.name tokenId content)
+
 /-- `POST /api/sources/<name>/drafts`: store a draft in the source, never send it. -/
 def createDraft (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (name : String)
     (r : Req) : ApiM ApiResponse := do
@@ -802,23 +804,12 @@ def createDraft (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (name
   checkHeaderFields d
   if let .error e := kind.checkDraft d then fail (.badRequest e)
   let attachments ← attachmentsFrom ctx.config (((← field? j "attachments") : Option (Array Json)).getD #[])
-  -- Not under the database lock: talking to a mail server takes seconds.
-  let saved ← match ← liftIO ((kind.saveDraft source ctx.config.dbPath d attachments original).toBaseIO) with
-    | .ok saved => pure saved
-    | .error e => fail (.badGateway s!"draft not stored: {e}")
-  let content := (toJson saved).mergeObj (Json.mkObj [
-    ("to", toJson d.to), ("cc", toJson d.cc), ("bcc", toJson d.bcc), ("subject", d.subject),
-    ("inReplyTo", toJson inReplyTo), ("attachments", toJson (attachments.map (·.filename)))])
-  let tokenId := match owner with
-    | .token t => some t
-    | .anyone => none
-  let stored ← ctx.dbM (Db.addDraft · name tokenId content)
+  let stored ← storeInSource ctx owner source kind d attachments original inReplyTo
   pure { status := .created, body := toJson stored }
 
-/-- `DELETE /api/sources/<name>/drafts/<id>`: delete a draft stored through the API, in the
-    source and from the list. -/
-def deleteDraft (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (name : String)
-    (id : Int) : ApiM ApiResponse := do
+/-- Delete a draft stored through the API, in the source and from the list. -/
+def removeFromSource (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (name : String)
+    (id : Int) : ApiM DraftDeletion := do
   let (source, kind) ← draftingSource ctx scope name
   let some stored ← ctx.dbM (Db.getDraft · name id owner) | fail (.notFound "no such draft")
   let some saved := stored.saved | fail (.server "the stored draft is unreadable")
@@ -826,12 +817,165 @@ def deleteDraft (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (name
     | .ok result => pure result
     | .error e => fail (.badGateway s!"draft not deleted: {e}")
   discard <| ctx.dbM (Db.deleteDraft · name id)
-  ok <| Json.mkObj <| [("deleted", (true : Json)), ("found", toJson (result != .gone)),
+  pure result
+
+/-- What deleting a draft in its source did, as `DELETE /api/sources/<name>/drafts/<id>` says. -/
+def deletionJson (result : DraftDeletion) : Json :=
+  Json.mkObj <| [("deleted", (true : Json)), ("found", toJson (result != .gone)),
     ("removed", toJson (result == .removed))] ++
     if result == .marked then [("markedDeleted", (true : Json)), ("note", toJson
       "the server cannot remove one message alone (no UIDPLUS), so the draft is only flagged \
        \\Deleted; your mail program removes it when it next expunges the folder")]
     else []
+
+/-- `DELETE /api/sources/<name>/drafts/<id>`: delete a draft stored through the API, in the
+    source and from the list. -/
+def deleteDraft (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (name : String)
+    (id : Int) : ApiM ApiResponse := do
+  ok (deletionJson (← removeFromSource ctx scope owner name id))
+
+/-! ## Messages being written
+
+What the web interface saves while a message is written -- a new one or a reply, through any
+source that can send -- so that closing it, a reload or another device loses nothing:
+
+* `GET /api/drafts`: the messages being written, last changed first; each a `ComposeDraft`
+  (`source`, `to`, `cc`, `bcc`, `subject`, `body`, `inReplyTo`, `all`, `mailDraft`) with its
+  `id`, `createdAt` and `updatedAt`. `GET /api/drafts/<id>`: one of them.
+* `POST /api/drafts` keeps a new one (`201`); `PUT /api/drafts/<id>` replaces what one holds.
+  Body: a `ComposeDraft`, every field optional but `source`, which must be one that can send;
+  `inReplyTo` a notification of that source. Nothing need be finished: an address half typed is
+  kept as typed. At most `ComposeDraft.maxBytes` of text (`413`).
+* `DELETE /api/drafts/<id>` discards one.
+* `POST /api/drafts/<id>/mail` stores a copy in the source's drafts folder, as
+  `POST /api/sources/<name>/drafts` does (with the text as written, the quote already in it),
+  for a mail program to finish; the copy stored before is deleted, and `mailDraft` is the new
+  one. Only for sources that keep drafts (`canDraft`).
+
+Sending with `"draft": <id>` in the body of `POST /api/notifications/<id>/reply` or
+`POST /api/sources/<name>/messages` discards that draft once the message is sent, and so does
+`DELETE /api/drafts/<id>`: both also delete its copy in the drafts folder, if it has one; that
+failing does not fail them (the answer says so, under `mailDraft`).
+
+They are kept here and not in the source: saving as one types would store a new message in the
+drafts folder every few seconds, and on a server without UIDPLUS leave each old one only
+flagged `\Deleted` (see "Drafts" above). The copy in the folder is made when asked for.
+
+The same permission as drafts kept in a source: `drafts` in a token's scope, and the source in
+it; a token sees only the drafts it saved, a session all of them; a draft whose source, or whose
+notification answered, is outside the scope is `404`. Sealed in the database like everything
+else (`Db.StoredCompose`). -/
+
+/-- A message being written, from a request body: through a source the scope sees and that can
+    send, answering a notification of it the scope sees. -/
+def composeFrom (ctx : AppContext) (scope : Scope) (r : Req) : ApiM ComposeDraft := do
+  let d : ComposeDraft ← match fromJson? (← parseJson r.body) with
+    | .ok d => pure d
+    | .error e => fail (.badRequest e)
+  discard <| sendingSource ctx scope d.source
+  if d.size > ComposeDraft.maxBytes then
+    fail (.tooLarge s!"a draft may hold at most {formatBytes ComposeDraft.maxBytes} of text")
+  if let some id := d.inReplyTo then
+    let n ← visible ctx scope id
+    if n.source != d.source then
+      fail (.badRequest s!"notification {id} is not from source '{d.source}'")
+  -- Which copy in the drafts folder it has is for angelia to keep track of.
+  pure { d with mailDraft := none }
+
+/-- The messages being written that `owner` may see and that are within the scope. -/
+def composeDrafts (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) :
+    ApiM (Array Db.StoredCompose) := do
+  let ds ← ctx.dbM (Db.listCompose · owner)
+  ds.filterM fun d => do
+    if !scope.allowsSource d.draft.source then return false
+    match d.draft.inReplyTo with
+    | none => return true
+    | some id => return (← ctx.dbM (Db.getNotification · scope id)).isSome
+
+def composeDraft (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (id : Int) :
+    ApiM Db.StoredCompose := do
+  let some d := (← composeDrafts ctx scope owner).find? (·.id == id)
+    | fail (.notFound "no such draft")
+  pure d
+
+/-- Delete the copy of a message being written in its source's drafts folder, if it has one: what
+    that did, or why it did not, for the answer. Never fails, since what it follows -- sending, or
+    discarding the draft -- is done. -/
+def dropMailCopy (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (d : ComposeDraft) :
+    IO (Option Json) := do
+  let some id := d.mailDraft | return none
+  match ← (removeFromSource ctx scope owner d.source id).run with
+  | .ok result => return some (deletionJson result)
+  | .error e => return some e.toResponse.body
+
+/-- Discard a message being written, and its copy in the drafts folder. -/
+def discardCompose (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (id : Int) :
+    ApiM (Option Json) := do
+  let d ← composeDraft ctx scope owner id
+  discard <| ctx.dbM (Db.deleteCompose · id owner)
+  liftIO (dropMailCopy ctx scope owner d.draft)
+
+def updateCompose (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (id : Int)
+    (r : Req) : ApiM ApiResponse := do
+  let before ← composeDraft ctx scope owner id
+  let d ← composeFrom ctx scope r
+  -- A copy in another source's folder is not this message's any more.
+  let mailDraft ← if d.source == before.draft.source then pure before.draft.mailDraft else
+    discard <| liftIO (dropMailCopy ctx scope owner before.draft)
+    pure none
+  let some stored ← ctx.dbM (Db.updateCompose · id owner { d with mailDraft })
+    | fail (.notFound "no such draft")
+  ok (toJson stored)
+
+/-- `POST /api/drafts/<id>/mail`: a copy of a message being written in its source's drafts folder,
+    in place of the one stored before. -/
+def mailCopy (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (id : Int) :
+    ApiM ApiResponse := do
+  let stored ← composeDraft ctx scope owner id
+  let d := stored.draft
+  let (source, kind) ← draftingSource ctx scope d.source
+  checkHeaderFields d.message
+  if let .error e := kind.checkDraft d.message then fail (.badRequest e)
+  -- Whether the scope sees it was checked with the draft.
+  let original ← match d.inReplyTo with
+    | some nid => ctx.dbM (Db.rawPayload · nid)
+    | none => pure none
+  let copy ← storeInSource ctx owner source kind d.message #[] original d.inReplyTo
+  let previous ← liftIO (dropMailCopy ctx scope owner d)
+  let some updated ← ctx.dbM (Db.updateCompose · id owner { d with mailDraft := some copy.id })
+    | fail (.notFound "no such draft")
+  ok (Json.mkObj [("draft", toJson updated), ("mailDraft", toJson copy), ("previous", toJson previous)])
+
+/-- The draft a send request names (`"draft": <id>`), discarded once it is sent. -/
+def afterSending (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (draft : Option Int)
+    (resp : ApiResponse) : ApiM ApiResponse := do
+  let some id := draft | return resp
+  -- A token without `drafts` has none.
+  if !scope.drafts then return resp
+  match ← (discardCompose ctx scope owner id).run with
+  | .ok (some copy) => return { resp with body := resp.body.setObjVal! "mailDraft" copy }
+  | _ => return resp
+
+/-- `POST /api/notifications/<id>/reply`: the prefilled reply (`"all": true` for everyone), with
+    whatever the body gives instead -- usually just `body`. With `"draft": <id>`, that message
+    being written is discarded once this is sent. -/
+def reply (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (id : Int) (r : Req) :
+    ApiM ApiResponse := do
+  let j ← parseJson r.body
+  let all := ((← field? j "all") : Option Bool).getD false
+  let draft ← field? j "draft"
+  let (_, source, kind, payload) ← replyContext ctx scope id
+  let base := (kind.replyDraft source payload all).getD {}
+  afterSending ctx scope owner draft (← sendAndStore ctx source kind (← draftFrom j base) (some payload))
+
+/-- `POST /api/sources/<name>/messages`: a new message, `{"to", "cc", "bcc", "subject", "body"}`,
+    and `"draft"` as for `reply`. -/
+def compose (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (name : String) (r : Req) :
+    ApiM ApiResponse := do
+  let (source, kind) ← sendingSource ctx scope name
+  let j ← parseJson r.body
+  let draft ← field? j "draft"
+  afterSending ctx scope owner draft (← sendAndStore ctx source kind (← draftFrom j) none)
 
 /-- The first path segments of the routes only a logged-in session may use. -/
 def sessionOnly : List String := ["second-factors", "tokens", "labels", "rules", "views"]
@@ -874,8 +1018,23 @@ def dispatch (ctx : AppContext) (r : Req) : ApiM ApiResponse := do
   | .get, ["notifications", id, "reply"] =>
     let all := ["1", "true"].contains ((r.query "all").getD "")
     ok (toJson (← replyDraft ctx scope (← parseId id) all))
-  | .post, ["notifications", id, "reply"] => requireSend; reply ctx scope (← parseId id) r
-  | .post, ["sources", name, "messages"] => requireSend; compose ctx scope name r
+  | .post, ["notifications", id, "reply"] => requireSend; reply ctx scope draftOwner (← parseId id) r
+  | .post, ["sources", name, "messages"] => requireSend; compose ctx scope draftOwner name r
+  | .get, ["drafts"] => requireDrafts; ok (toJson (← composeDrafts ctx scope draftOwner))
+  | .post, ["drafts"] =>
+    requireDrafts
+    let tokenId := match principal with
+      | .session => none
+      | .token id _ => some id
+    let stored ← ctx.dbM (Db.addCompose · tokenId (← composeFrom ctx scope r))
+    pure { status := .created, body := toJson stored }
+  | .get, ["drafts", id] => requireDrafts; ok (toJson (← composeDraft ctx scope draftOwner (← parseId id)))
+  | .put, ["drafts", id] => requireDrafts; updateCompose ctx scope draftOwner (← parseId id) r
+  | .delete, ["drafts", id] =>
+    requireDrafts
+    let copy ← discardCompose ctx scope draftOwner (← parseId id)
+    ok (Json.mkObj [("deleted", true), ("mailDraft", toJson copy)])
+  | .post, ["drafts", id, "mail"] => requireDrafts; mailCopy ctx scope draftOwner (← parseId id)
   | .post, ["sources", name, "drafts"] => requireDrafts; createDraft ctx scope draftOwner name r
   | .get, ["sources", name, "drafts"] =>
     requireDrafts

@@ -201,6 +201,18 @@ def schemaSql : String := "
   );
   CREATE INDEX IF NOT EXISTS api_draft_source ON api_draft (source);
 
+  -- Messages being written (`/api/drafts`), saved as they are typed. Sealed: all of what was
+  -- written (a `ComposeDraft`). `source` (which may change while writing a new message) and
+  -- `token_id` (as in `api_draft`) are plain, for who may see one.
+  CREATE TABLE IF NOT EXISTS compose_draft (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    token_id INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    content BLOB NOT NULL
+  );
+
   -- Small facts about the database itself, such as which normalisers derived its notifications.
   CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -1168,6 +1180,84 @@ def deleteDraft (db : Conn) (source : String) (id : Int) : IO Bool := do
   let rows ← (← db query!"DELETE FROM api_draft WHERE source = {source} AND id = {i64 id}
     RETURNING id" as Int64).toArray
   return !rows.isEmpty
+
+/-! ## Drafts being written -/
+
+/-- Bound to the row and its source, so a sealed draft cannot be moved to another. -/
+private def composeAad (source : String) (id : Int) : String := s!"compose\x00{source}\x00{id}"
+
+/-- A message being written (see `ComposeDraft`), as stored. -/
+structure StoredCompose where
+  id : Int
+  /-- The API token that saved it; `none` for a logged-in session. -/
+  tokenId : Option Int
+  createdAt : Int
+  updatedAt : Int
+  draft : ComposeDraft
+
+instance : ToJson StoredCompose where
+  toJson d := (toJson d.draft).mergeObj (Json.mkObj [("id", d.id), ("createdAt", d.createdAt),
+    ("updatedAt", d.updatedAt)])
+
+def DraftOwner.allowsToken : DraftOwner → Option Int → Bool
+  | .anyone, _ => true
+  | .token t, tokenId => tokenId == some t
+
+/-- Keep a new message being written, saved by the token `tokenId` (`none`: a session). -/
+def addCompose (db : Conn) (tokenId : Option Int) (d : ComposeDraft) : IO StoredCompose := do
+  let now ← nowSeconds
+  let k ← Vault.keys
+  withTransaction db do
+    let rows ← (← db query!"INSERT INTO compose_draft (source, token_id, created_at, updated_at, content)
+      VALUES ({d.source}, {tokenId.map i64}, {i64 now}, {i64 now}, {ByteArray.empty}) RETURNING id"
+      as Int64).toArray
+    let id := rows[0]!.toInt
+    let sealed ← Vault.seal k (composeAad d.source id) (toJson d).compress
+    db exec!"UPDATE compose_draft SET content = {sealed} WHERE id = {i64 id}"
+    return { id, tokenId, createdAt := now, updatedAt := now, draft := d }
+
+/-- The messages being written that `owner` may see, last changed first. -/
+def listCompose (db : Conn) (owner : DraftOwner := .anyone) : IO (Array StoredCompose) := do
+  let rows ← (← db query!"SELECT id, source, token_id, created_at, updated_at, content
+    FROM compose_draft ORDER BY updated_at DESC, id DESC"
+    as (Int64 × String × Option Int64 × Int64 × Int64 × ByteArray)).toArray
+  let k ← Vault.keys
+  let rows := rows.filter fun (_, _, tokenId, _) => owner.allowsToken (tokenId.map (·.toInt))
+  rows.filterMapM fun (id, source, tokenId, createdAt, updatedAt, sealed) => do
+    let text ← Vault.open k (composeAad source id.toInt) sealed
+    let some draft := (Json.parse text >>= fromJson?).toOption | return none
+    return some { id := id.toInt, tokenId := tokenId.map (·.toInt), createdAt := createdAt.toInt
+                  updatedAt := updatedAt.toInt, draft }
+
+def getCompose (db : Conn) (id : Int) (owner : DraftOwner := .anyone) :
+    IO (Option StoredCompose) := do
+  return (← listCompose db owner).find? (·.id == id)
+
+/-- Replace what a message being written holds; `none` if it is not there for `owner`. -/
+def updateCompose (db : Conn) (id : Int) (owner : DraftOwner) (d : ComposeDraft) :
+    IO (Option StoredCompose) := do
+  let now ← nowSeconds
+  let k ← Vault.keys
+  withTransaction db do
+    let rows ← (← db query!"SELECT token_id, created_at FROM compose_draft WHERE id = {i64 id}"
+      as (Option Int64 × Int64)).toArray
+    let some (tokenId, createdAt) := rows[0]? | return none
+    let tokenId := tokenId.map (·.toInt)
+    if !owner.allowsToken tokenId then return none
+    let sealed ← Vault.seal k (composeAad d.source id) (toJson d).compress
+    db exec!"UPDATE compose_draft SET source = {d.source}, updated_at = {i64 now},
+      content = {sealed} WHERE id = {i64 id}"
+    return some { id, tokenId, createdAt := createdAt.toInt, updatedAt := now, draft := d }
+
+/-- Forget a message being written; `false` if it is not there for `owner`. -/
+def deleteCompose (db : Conn) (id : Int) (owner : DraftOwner := .anyone) : IO Bool :=
+  withTransaction db do
+    let rows ← (← db query!"SELECT token_id FROM compose_draft WHERE id = {i64 id}"
+      as Option Int64).toArray
+    let some tokenId := rows[0]? | return false
+    if !owner.allowsToken (tokenId.map (·.toInt)) then return false
+    db exec!"DELETE FROM compose_draft WHERE id = {i64 id}"
+    return true
 
 /-! ## Meta -/
 
