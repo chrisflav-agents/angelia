@@ -57,14 +57,14 @@ const $ = (id) => document.getElementById(id);
 const responses = new Map();
 const RESPONSES_KEPT = 100;
 
-async function api(method, path, body, { keepalive } = {}) {
+async function api(method, path, body) {
   const kept = method === "GET" ? responses.get(path) : undefined;
   const headers = body ? { "Content-Type": "application/json" } : {};
   if (kept) headers["If-None-Match"] = kept.etag;
   const res = await fetch("/api/" + path, {
     method, headers,
     body: body ? JSON.stringify(body) : undefined,
-    credentials: "same-origin", keepalive,
+    credentials: "same-origin",
   });
   if (res.status === 304 && kept) {
     responses.delete(path);
@@ -506,8 +506,29 @@ const canSend = (source) => sendingSources().some((s) => s.name === source);
 
 const canDraft = (source) => state.sources.configured.some((s) => s.name === source && s.canDraft);
 
-/** The new message last left unsent, which "New message" goes back to: its id, never its text. */
+/** The new message last left unsent, which "New message" goes back to: the key its dialog gave
+    it (`key` in `/api/drafts`), never its text. */
 const LAST_DRAFT = "draft";
+
+/** What a request kept alive past the page may carry: browsers refuse more than 64 KiB in all
+    such requests together. */
+const KEEPALIVE_BYTES = 60000;
+
+/** A draft too large to send as the page is left is kept in the tab (`sessionStorage`, gone with
+    it) until the dialog is opened again and saves it: `{ key, id, at, draft }`. */
+const UNSAVED = "angelia.unsaved";
+const unsaved = {
+  get: () => { try { return JSON.parse(sessionStorage.getItem(UNSAVED)); } catch (_) { return null; } },
+  set: (v) => { try { sessionStorage.setItem(UNSAVED, JSON.stringify(v)); } catch (_) { /* full */ } },
+  clear: (key) => {
+    try { if (unsaved.get()?.key === key) sessionStorage.removeItem(UNSAVED); } catch (_) { /* none */ }
+  },
+};
+
+/** A random key for a draft, so that saving it again -- after the page came back from the
+    browser's cache, say -- never makes a second one. */
+const draftKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+  (b) => b.toString(16).padStart(2, "0")).join("");
 
 /** Write a message: a new one, or with `reply` the answer to that notification (`all`: to
     everyone it went to), prefilled by the server the way the source answers. The same for every
@@ -523,11 +544,20 @@ async function composeDialog({ reply, all, resume } = {}) {
     try { saved = (await api("GET", "drafts")).find((d) => d.inReplyTo === reply.id) || null; }
     catch (_) { /* written afresh */ }
   }
-  if (!saved && !reply && prefs.get(LAST_DRAFT, "")) {
-    try { saved = await api("GET", "drafts/" + prefs.get(LAST_DRAFT, "")); }
-    catch (_) { prefs.set(LAST_DRAFT, ""); }
-    if (saved?.inReplyTo != null) saved = null;
+  const lastKey = prefs.get(LAST_DRAFT, "");
+  let looked = false;
+  if (!saved && !reply && lastKey) {
+    try {
+      saved = (await api("GET", "drafts")).find((d) => d.key === lastKey && d.inReplyTo == null) || null;
+      looked = true;
+    } catch (_) { /* written afresh */ }
   }
+  // Left in this tab too large to send as the page went: newer than what the server has.
+  let left = unsaved.get();
+  if (left && !(saved ? left.id === saved.id || left.key === saved.key
+    : reply ? left.draft.inReplyTo === reply.id && left.id == null : left.key === lastKey)) left = null;
+  if (left && saved && left.at <= saved.updatedAt * 1000) { unsaved.clear(left.key); left = null; }
+  if (looked && !saved && !left) prefs.set(LAST_DRAFT, "");
   if (saved?.inReplyTo != null) {
     reply = reply || { id: saved.inReplyTo, source: saved.source };
     all = saved.all;
@@ -537,11 +567,11 @@ async function composeDialog({ reply, all, resume } = {}) {
     try { draft = await api("GET", `notifications/${reply.id}/reply` + (all ? "?all=1" : "")); }
     catch (err) { alert(err.message); return; }
   }
-  const shown = saved || draft;
+  const shown = left ? left.draft : saved || draft;
   const from = h("select", {}, (reply ? [{ name: reply.source }] : sendingSources())
     .map((s) => h("option", { value: s.name }, s.name)));
   if (reply) from.disabled = true;
-  else if (saved) from.value = saved.source;
+  else if (left || saved) from.value = shown.source;
   const list = (xs) => xs.join(", ");
   const to = h("input", { value: list(shown.to), placeholder: "name@example.org, …" });
   const cc = h("input", { value: list(shown.cc) });
@@ -569,50 +599,67 @@ async function composeDialog({ reply, all, resume } = {}) {
   const fields = (input) => input.value.trim() ? [input.value.trim()] : [];
   const snapshot = () => ({ source: from.value, to: fields(to), cc: fields(cc), bcc: fields(bcc),
     subject: subject.value, body: body.value, inReplyTo: reply ? reply.id : null, all: !!all });
-  // What the server holds: nothing is saved until something is written.
-  let id = saved ? saved.id : null;
-  let stored = JSON.stringify(snapshot());
-  // Saves asked for and not done: while the first is under way, leaving the page lets it finish
-  // rather than create the draft a second time.
-  let sending = false, finished = false, pending = 0, timer;
+  // What the server holds: nothing is saved until something is written. Every save carries the
+  // dialog's key, so that the server keeps one draft however often it is created, and a count,
+  // so that an older save arriving after a newer one is not kept.
+  let id = saved ? saved.id : left ? left.id ?? null : null;
+  const key = left ? left.key : draftKey();
+  let rev = 0;
+  let stored = left ? null : JSON.stringify(snapshot());
+  let sending = false, finished = false, timer;
   let saving = Promise.resolve();
-  const remember = () => { if (!reply && id !== null) prefs.set(LAST_DRAFT, String(id)); };
-  const forget = () => { if (prefs.get(LAST_DRAFT, "") === String(id)) prefs.set(LAST_DRAFT, ""); };
+  const remember = () => { if (!reply) prefs.set(LAST_DRAFT, key); };
+  const forget = () => { if (prefs.get(LAST_DRAFT, "") === key) prefs.set(LAST_DRAFT, ""); };
   /** Save what changed since the last save, one save at a time; `force` keeps it even unchanged. */
   const save = (force) => {
     clearTimeout(timer);
-    pending++;
     saving = saving.then(async () => {
       const now = snapshot();
       const text = JSON.stringify(now);
-      if (finished || sending || (text === stored && !(force && id === null))) { pending--; return; }
+      if (finished || sending || (text === stored && !(force && id === null))) return;
       status.textContent = "Saving…";
-      // Small enough for the browser to finish it after the page is gone (64 KiB at most).
-      const keepalive = text.length < 60000;
+      const payload = { ...now, key, rev: ++rev };
       try {
-        const d = id === null ? await api("POST", "drafts", now, { keepalive })
-          : await api("PUT", `drafts/${id}`, now, { keepalive });
+        const d = id === null ? await api("POST", "drafts", payload)
+          : await api("PUT", `drafts/${id}`, payload);
         id = d.id;
         stored = text;
         remember();
+        unsaved.clear(key);
         status.textContent = "Draft saved " + clock(new Date());
       } catch (err) {
         status.textContent = "Draft not saved: " + err.message;
-      } finally {
-        pending--;
       }
     });
     return saving;
   };
-  /** Leaving the page: a request that outlives it, with what was not saved yet. */
+  /** Leaving the page: what was not saved yet, in a request that outlives the page if it is small
+      enough to (`KEEPALIVE_BYTES`); one larger is also kept in the tab, for when the dialog is
+      opened again. Not waiting for a save under way: the key and the count sort them out. */
   const leave = () => {
-    const text = JSON.stringify(snapshot());
-    if (finished || sending || text === stored || (id === null && pending > 0)) return;
+    const now = snapshot();
+    const text = JSON.stringify(now);
+    if (finished || sending || text === stored) return;
+    clearTimeout(timer);
+    const payload = JSON.stringify({ ...now, key, rev: ++rev });
+    const keepalive = new Blob([payload]).size <= KEEPALIVE_BYTES;
+    if (!keepalive) unsaved.set({ key, id, at: Date.now(), draft: now });
+    // "New message" goes back to it, even if its id is never learnt here.
+    remember();
     fetch("/api/drafts" + (id === null ? "" : "/" + id), { method: id === null ? "POST" : "PUT",
-      keepalive: true, credentials: "same-origin", headers: { "Content-Type": "application/json" },
-      body: text }).catch(() => { /* the page is gone */ });
+      keepalive, credentials: "same-origin", headers: { "Content-Type": "application/json" },
+      body: payload }).catch(() => { /* the page is gone */ });
     // Sent: a save the page's going hidden asks for next has nothing more to send.
     stored = text;
+  };
+  // Back from the browser's cache: whether that last request arrived is not known, so it is made
+  // again -- with the same key, so the server keeps one draft, and its id is learnt.
+  const back = (e) => { if (e.persisted && !finished && !sending) { stored = null; save(); } };
+  /** The id of the draft on the server, if there is one: one created as the page was left, its id
+      not learnt, is found by its key. */
+  const settle = () => {
+    if (id === null && rev > 0) stored = null;
+    return save();
   };
   const hidden = () => { if (document.visibilityState === "hidden") save(); };
 
@@ -628,7 +675,7 @@ async function composeDialog({ reply, all, resume } = {}) {
       }
       sendButton.disabled = true;
       sendButton.textContent = "Sending…";
-      await save();
+      await settle();
       sending = true;
       // The server discards the draft once the message is sent.
       if (id !== null) message.draft = id;
@@ -637,6 +684,7 @@ async function composeDialog({ reply, all, resume } = {}) {
         else await api("POST", `sources/${encodeURIComponent(from.value)}/messages`, message);
         finished = true;
         forget();
+        unsaved.clear(key);
         close();
         refresh();
       } catch (err) {
@@ -649,6 +697,8 @@ async function composeDialog({ reply, all, resume } = {}) {
     const discard = async () => {
       if (body.value.trim() && !confirm("Discard this draft?")) return;
       clearTimeout(timer);
+      // Nothing more to save, but the draft made as the page was left, to find.
+      if (id === null && rev > 0) await settle();
       await saving;
       finished = true;
       if (id !== null) {
@@ -656,6 +706,7 @@ async function composeDialog({ reply, all, resume } = {}) {
         catch (err) { finished = false; error.textContent = err.message; return; }
       }
       forget();
+      unsaved.clear(key);
       close();
     };
     mailButton.addEventListener("click", async () => {
@@ -666,6 +717,13 @@ async function composeDialog({ reply, all, resume } = {}) {
         if (id === null) throw new Error("the draft is not saved");
         const res = await api("POST", `drafts/${id}/mail`);
         status.textContent = `Copy saved in ${res.mailDraft.folder} ` + clock(new Date());
+        // The copy before is deleted; if that fails, angelia tries again with the next copy.
+        if (res.previous?.error) {
+          error.textContent = `The copy saved before could not be deleted (${res.previous.error}); ` +
+            "it will be tried again.";
+        } else if (res.previous?.markedDeleted) {
+          status.textContent += "; the copy before is only flagged deleted";
+        }
       } catch (err) {
         error.textContent = err.message;
       } finally {
@@ -686,16 +744,20 @@ async function composeDialog({ reply, all, resume } = {}) {
         h("button", { onclick: close, title: "Close; the draft is kept" }, "Close"), sendButton),
     ];
   }, "compose-dialog");
-  if (saved) status.textContent = "Draft from " + when(saved.updatedAt);
+  if (left) status.textContent = "Not saved when the page was left; saving…";
+  else if (saved) status.textContent = "Draft from " + when(saved.updatedAt);
   // Saved a second after typing stops, and whenever the page is hidden or left.
   dlg.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(save, 1000); });
   from.addEventListener("change", () => save());
   document.addEventListener("visibilitychange", hidden);
   window.addEventListener("pagehide", leave);
+  window.addEventListener("pageshow", back);
+  if (left) save();
   // Escape, Close or sending: whatever is written is kept, unless sent or discarded.
   dlg.addEventListener("close", () => {
     document.removeEventListener("visibilitychange", hidden);
     window.removeEventListener("pagehide", leave);
+    window.removeEventListener("pageshow", back);
     save().then(refresh);
   });
   // A reply is written above the quote.
