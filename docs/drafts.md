@@ -1,5 +1,66 @@
 # Drafts
 
+There are two kinds: drafts kept in a *source* (below, from "Keeping drafts is a permission"),
+and *messages being written*, which angelia keeps itself while you write them in the web
+interface (next section).
+
+## Messages being written: `/api/drafts`
+
+The web interface saves what is written in its compose and reply dialog as a draft on the
+server: a second after typing stops, when the dialog is closed (Close, Escape) and when the page
+is hidden or left. Opening the reply to the same message again, or "New message" again (the last
+new message left unsent, remembered by its id in the browser), goes back to it; **Drafts** in the
+sidebar lists them all, to resume or discard; a message with a reply being written shows
+"Continue draft". **Discard** deletes it, and sending deletes it once the message is sent.
+
+| Method   | Path                    | What it does                                         |
+|----------|-------------------------|------------------------------------------------------|
+| `GET`    | `/api/drafts`           | the messages being written, last changed first       |
+| `POST`   | `/api/drafts`           | keep a new one (`201`)                               |
+| `GET`    | `/api/drafts/<id>`      | one of them                                          |
+| `PUT`    | `/api/drafts/<id>`      | replace what it holds                                |
+| `DELETE` | `/api/drafts/<id>`      | discard it (and its copy in the drafts folder)       |
+| `POST`   | `/api/drafts/<id>/mail` | store a copy in the source's drafts folder           |
+
+A draft is
+
+```json
+{ "source": "mail", "to": ["Ann <ann@"], "cc": [], "bcc": [], "subject": "Re: Plans",
+  "body": "Friday works", "inReplyTo": 1234, "all": false, "mailDraft": null }
+```
+
+and is answered with its `id`, `createdAt` and `updatedAt` besides. Only `source` is required,
+and it must be a source that can send (`canSend`); `inReplyTo` (also `in_reply_to`) a
+notification of that source. Nothing need be finished -- an address half typed is kept as typed;
+what is sent is checked when it is sent. All the text of one draft together is at most 1 MiB
+(`413` above). `mailDraft` is set by angelia only.
+
+To send one, send as always (`POST /api/notifications/<id>/reply` or
+`POST /api/sources/<name>/messages`) with `"draft": <id>` added to the body: once the message is
+sent, the draft is deleted, with its copy in the drafts folder if it has one.
+
+They are kept in the database (table `compose_draft`), sealed like notifications, bound to their
+row and source. The same permission as the drafts below applies: `drafts` in a token's scope,
+the source in it; a token sees only the drafts it saved itself, a session all of them; a draft
+answering a notification the token cannot see is `404` to it.
+
+### Why not straight into the drafts folder
+
+Every IMAP source has a drafts folder, and angelia can store drafts there (below), so why keep
+these apart? Saving as one types would store a new message in the folder every few seconds --
+IMAP cannot change a message, only add one and delete the old -- and on a server without UIDPLUS
+the old ones would only be flagged `\Deleted`, piling up until a mail program compacts the folder.
+So the drafts folder gets a copy when asked for: **Save to mail drafts** in the dialog (for IMAP
+sources) calls `POST /api/drafts/<id>/mail`, which stores the text as written there -- with the
+reply's `In-Reply-To` and `References`, the quote being part of the text already -- and deletes the
+copy it stored before. Sending or discarding the draft deletes the last copy too; if that fails
+(the server is unreachable), the message is still sent, and the answer says why under
+`mailDraft`. Drafts written in another mail program are not read from the folder: the drafts
+folder is not synced (see "The drafts folder" below). GitHub, Zulip and ingest sources have
+no drafts folder, and keep their drafts in angelia only.
+
+## Drafts kept in a source
+
 A client can prepare a message in the account it belongs to without being able to send it:
 angelia stores the draft in the source -- for mail, in the account's drafts folder, flagged
 `\Draft` -- and a person finishes and sends it from any mail program. Nothing is ever sent from

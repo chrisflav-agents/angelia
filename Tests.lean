@@ -1036,6 +1036,150 @@ def draftImapTests (s : Suite) : IO Unit := do
     s.eq "deleted once only" (← apiRequest ctx drafter .delete (path ++ [toString id])).status .notFound
     IO.FS.removeDirAll dir
 
+/-! ## Messages being written (`/api/drafts`) -/
+
+def composeDraftTests (s : Suite) : IO Unit := do
+  IO.println "drafts being written"
+  let d : ComposeDraft := { source := "mail", to := #["ann@"], subject := "Re: x\r\nBcc: y",
+                            body := "Hälfte", inReplyTo := some 7, all := true, mailDraft := some 3 }
+  s.eq "round trip" (fromJson? (toJson d) |>.toOption) (some d)
+  s.eq "only the source is needed" (fromJson? (Json.mkObj [("source", "mail")]) |>.toOption)
+    (some ({ source := "mail" } : ComposeDraft))
+  s.check "no source: an error" ((fromJson? (Json.mkObj [("body", "x")]) : Except String ComposeDraft)
+    matches .error _)
+  s.eq "in_reply_to as well" ((fromJson? (Json.mkObj [("source", "m"), ("in_reply_to", 5)]) :
+    Except String ComposeDraft).toOption.bind (·.inReplyTo)) (some 5)
+  s.eq "size counts bytes" ({ source := "m", to := #["äb"], body := "ü" } : ComposeDraft).size 5
+  s.eq "the message as written" d.message
+    { to := #["ann@"], subject := "Re: x\r\nBcc: y", body := "Hälfte" }
+  -- Sealed in the database, and bound to its row.
+  let dir ← IO.FS.createTempDir
+  Vault.install (← IO.getRandomBytes 32)
+  let db ← Db.connect (dir / "c.sqlite")
+  Db.migrate db
+  let a ← Db.addCompose db none d
+  let b ← Db.addCompose db (some 9) { source := "other", body := "geheim" }
+  let raw ← (← db query!"SELECT content FROM compose_draft WHERE id = {Int64.ofInt b.id}" as ByteArray).toArray
+  s.check "sealed: the text is not in the database"
+    (raw.all fun bs => (String.fromUTF8? bs |>.map (·.splitOn "geheim" |>.length)) != some 2)
+  s.eq "read back" ((← Db.getCompose db a.id).map (·.draft)) (some d)
+  s.eq "a token sees its own only" ((← Db.listCompose db (.token 9)).map (·.id)) #[b.id]
+  s.eq "a session all" ((← Db.listCompose db).size) 2
+  s.eq "another token cannot change it"
+    ((← Db.updateCompose db b.id (.token 8) { source := "other" }).isSome) false
+  let u ← Db.updateCompose db b.id (.token 9) { source := "mail", body := "neu" }
+  s.eq "changed, source too" (u.map (·.draft)) (some { source := "mail", body := "neu" })
+  s.eq "and read back" ((← Db.getCompose db b.id).map (·.draft.body)) (some "neu")
+  -- A sealed draft moved to another row does not open.
+  db exec!"UPDATE compose_draft SET content = (SELECT content FROM compose_draft WHERE id = {Int64.ofInt b.id})
+    WHERE id = {Int64.ofInt a.id}"
+  s.check "moved to another row: does not open" ((← (Db.listCompose db).toBaseIO) matches .error _)
+  s.eq "another token cannot delete it" (← Db.deleteCompose db b.id (.token 8)) false
+  s.eq "deleted" (← Db.deleteCompose db b.id (.token 9)) true
+  s.eq "deleted once" (← Db.deleteCompose db b.id) false
+  IO.FS.removeDirAll dir
+
+/-- Through the API: kept, listed, changed, copied to the drafts folder, and gone once sent. -/
+def composeDraftApiTests (s : Suite) : IO Unit := do
+  IO.println "drafts being written, API"
+  let port := 11935
+  let smtpPort := 11936
+  withFakeImap port #[] do
+    let dir ← IO.FS.createTempDir
+    let out := dir / "smtp"
+    IO.FS.createDirAll out
+    let smtp ← IO.Process.spawn { cmd := "python3"
+      args := #["test/fake_smtp.py", out.toString, toString smtpPort]
+      stdin := .null, stdout := .null, stderr := .null }
+    try
+      IO.sleep 500
+      let dbPath := dir / "test.sqlite"
+      Vault.install (← IO.getRandomBytes 32)
+      let db ← Db.connect dbPath
+      Db.migrate db
+      let src := imapSource port [("smtp", Json.mkObj [
+        ("transport", toJson #["nc", "127.0.0.1", toString smtpPort])])]
+      let other : SourceConfig := { name := "gh", kind := "github", settings := Json.mkObj [] }
+      let ctx : Server.AppContext := {
+        config := { dbPath, sources := #[src, other] }, db := ← Std.Mutex.new db
+        onUnlock := pure (), loginLock := ← Std.Mutex.new (), pending := ← IO.mkRef #[] }
+      let cctx : ConnectorCtx := { source := src, dbPath, db, normalize := Connector.ImapSource.normalize
+                                   stop := ← IO.mkRef false }
+      discard <| cctx.ingest #[{ externalId := "mid:q@example.org"
+                                 payload := Json.mkObj [("raw", toAnswer), ("folder", "INBOX")] }]
+      let some nid ← Db.notificationIdOf db "mail" "mid:q@example.org"
+        | s.check "notification stored" false
+      let token (scope : Scope) : IO String := do
+        let t := "agl_" ++ (← randomToken 16)
+        discard <| Db.createToken db "t" (Crypto.sha256Hex t) scope
+        return t
+      let writer ← token { drafts := true, send := true }
+      let writer2 ← token { drafts := true }
+      let sender ← token { send := true }
+      let elsewhere ← token { drafts := true, sources := some #["gh"] }
+      let idOf (r : Server.ApiResponse) := (r.body.getObjValAs? Int "id").toOption.getD 0
+      let count (t : String) : IO (Option Nat) :=
+        return (← apiRequest ctx t .get ["drafts"]).body.getArr?.toOption.map (·.size)
+      let body := (Json.mkObj [("source", "mail"), ("inReplyTo", nid), ("to", toJson #["ann@"]),
+        ("body", "Halb geschrieben")]).compress
+      s.eq "send-only token may not keep one" (← apiRequest ctx sender .post ["drafts"] body).status
+        .forbidden
+      s.eq "a source out of scope is unknown" (← apiRequest ctx elsewhere .post ["drafts"] body).status
+        .notFound
+      s.eq "a source that cannot send" (← apiRequest ctx elsewhere .post ["drafts"]
+        "{\"source\":\"gh\"}").status .badRequest
+      s.eq "no source" (← apiRequest ctx writer .post ["drafts"] "{\"body\":\"x\"}").status .badRequest
+      s.eq "too much text" (← apiRequest ctx writer .post ["drafts"] (Json.mkObj [("source", "mail"),
+        ("body", String.ofList (List.replicate (ComposeDraft.maxBytes + 1) 'x'))]).compress).status
+        .payloadTooLarge
+      let r ← apiRequest ctx writer .post ["drafts"] body
+      s.eq "kept" r.status .created
+      s.eq "a half-typed address kept as typed" (r.body.getObjValAs? (Array String) "to").toOption
+        (some #["ann@"])
+      let id := idOf r
+      s.eq "listed" (← count writer) (some 1)
+      s.eq "not to another token" (← count writer2) (some 0)
+      s.eq "nor fetched by it" (← apiRequest ctx writer2 .get ["drafts", toString id]).status .notFound
+      s.eq "nor changed by it" (← apiRequest ctx writer2 .put ["drafts", toString id] body).status
+        .notFound
+      s.eq "no credentials: 401" ((← Server.runApi ctx { method := .get, segments := ["drafts"]
+        query := fun _ => none, body := "", header := fun _ => none }).status) .unauthorized
+      let u ← apiRequest ctx writer .put ["drafts", toString id] (Json.mkObj [("source", "mail"),
+        ("inReplyTo", nid), ("to", toJson #["ann@example.org"]), ("subject", "Re: Treffen"),
+        ("body", "Gerne.")]).compress
+      s.eq "changed" ((u.body.getObjValAs? String "body").toOption) (some "Gerne.")
+      s.eq "read back" (((← apiRequest ctx writer .get ["drafts", toString id]).body.getObjValAs?
+        String "subject").toOption) (some "Re: Treffen")
+      -- A copy in the drafts folder, replaced by the next one.
+      let m ← apiRequest ctx writer .post ["drafts", toString id, "mail"]
+      s.eq "copied to the drafts folder" m.status .ok
+      let m2 ← apiRequest ctx writer .post ["drafts", toString id, "mail"]
+      s.eq "copied again" m2.status .ok
+      let fs ← folderContents port "Entwürfe"
+      s.eq "only the last copy is there" (fs.filter (!·.flags.contains "\\Deleted")).size 1
+      s.eq "its text, as written" ((fs.back?.bind (·.body)).map (parseMessage · |>.text)) (some "Gerne.")
+      s.check "the draft knows its copy"
+        ((((m2.body.getObjVal? "draft").toOption.bind (·.getObjValAs? Int "mailDraft" |>.toOption))
+          == (m2.body.getObjVal? "mailDraft").toOption.bind (·.getObjValAs? Int "id" |>.toOption)))
+        m2.body.compress
+      -- Sent: the draft and its copy go.
+      let sent ← apiRequest ctx writer .post ["notifications", toString nid, "reply"]
+        (Json.mkObj [("to", toJson #["ann@example.org"]), ("body", "Gerne."), ("draft", id)]).compress
+      s.eq "sent" sent.status .ok
+      s.eq "the draft is gone" (← count writer) (some 0)
+      s.eq "and its copy" ((← folderContents port "Entwürfe").filter (!·.flags.contains "\\Deleted")).size 0
+      -- Discarded: gone, and a new message too.
+      let n ← apiRequest ctx writer2 .post ["drafts"] "{\"source\":\"mail\",\"subject\":\"Neu\"}"
+      s.eq "a new message kept" n.status .created
+      s.eq "discarded" (← apiRequest ctx writer2 .delete ["drafts", toString (idOf n)]).status .ok
+      s.eq "discarded once" (← apiRequest ctx writer2 .delete ["drafts", toString (idOf n)]).status
+        .notFound
+      s.eq "nothing left" (← count writer2) (some 0)
+    finally
+      smtp.kill
+      discard smtp.wait
+    IO.FS.removeDirAll dir
+
 /-! ## Sent mail and answered threads, against `test/fake_imap.py` -/
 
 def mailFile (name : String) (lines : List String) (dir : System.FilePath) : IO Unit :=
@@ -1306,6 +1450,8 @@ def main : IO UInt32 := do
   sendingTests s
   draftTests s
   draftImapTests s
+  composeDraftTests s
+  composeDraftApiTests s
   readSyncTests s
   imapTests s
   githubTests s
