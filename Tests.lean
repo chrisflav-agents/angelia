@@ -1342,6 +1342,51 @@ def composeDraftApiTests (s : Suite) : IO Unit := do
       s.eq "discarded once" (← apiRequest ctx writer .delete ["drafts", toString (idOf c)]).status
         .notFound
       s.eq "nothing left" (← count writer) (some 0)
+      -- A copy the session stored on a token's draft is the session's: the token's next copy
+      -- cannot delete it, and keeps it to try again; the session's next copy deletes it.
+      let staleOf (r : Server.ApiResponse) : Option Nat := (r.body.getObjVal? "draft").toOption.bind
+        fun d => (d.getObjValAs? (Array Json) "staleMailDrafts").toOption.map (·.size)
+      let t ← apiRequest ctx writer .post ["drafts"] "{\"source\":\"mail\",\"subject\":\"Zu zweit\"}"
+      let tid := toString (idOf t)
+      s.eq "copied by the session" (← asSession .post ["drafts", tid, "mail"]).status .ok
+      let tm ← apiRequest ctx writer .post ["drafts", tid, "mail"]
+      s.eq "copied by the token" tm.status .ok
+      s.check "the session's copy is not the token's to delete"
+        ((tm.body.getObjVal? "previous").toOption.bind (·.getObjVal? "error" |>.toOption)).isSome
+        tm.body.compress
+      s.eq "so it is kept to try again" (staleOf tm) (some 1)
+      s.eq "both copies in the folder" (← unflagged) 2
+      let sm ← asSession .post ["drafts", tid, "mail"]
+      s.eq "tried again, and deleted" (staleOf sm) (some 0)
+      s.eq "only the last copy left" (← unflagged) 1
+      s.eq "discarded by the session" (← asSession .delete ["drafts", tid]).status .ok
+      s.eq "with its copy" (← unflagged) 0
+      -- One that cannot be read: gone by its id, and still discarded.
+      let ua ← apiRequest ctx writer .post ["drafts"] "{\"source\":\"mail\",\"body\":\"eins\"}"
+      let ub ← apiRequest ctx writer .post ["drafts"] "{\"source\":\"mail\",\"body\":\"zwei\"}"
+      db exec!"UPDATE compose_draft SET content = (SELECT content FROM compose_draft
+        WHERE id = {Int64.ofInt (idOf ub)}) WHERE id = {Int64.ofInt (idOf ua)}"
+      s.eq "unreadable: 410" (← apiRequest ctx writer .get ["drafts", toString (idOf ua)]).status .gone
+      s.eq "unreadable: no copy of it either"
+        (← apiRequest ctx writer .post ["drafts", toString (idOf ua), "mail"]).status .gone
+      s.eq "unreadable: not listed" (← count writer) (some 1)
+      s.eq "unreadable: still discarded"
+        (← apiRequest ctx writer .delete ["drafts", toString (idOf ua)]).status .ok
+      let rb ← apiRequest ctx writer .get ["drafts", toString (idOf ub)]
+      s.eq "the other one read as before" (rb.body.getObjValAs? String "body").toOption (some "zwei")
+      discard <| apiRequest ctx writer .delete ["drafts", toString (idOf ub)]
+      -- At most so many for a token: one more is 409, changing one is not.
+      let full := "agl_" ++ (← randomToken 16)
+      let fullId ← Db.createToken db "full" (Crypto.sha256Hex full) { drafts := true }
+      for _ in [0:Db.maxComposePerOwner] do
+        discard <| Db.saveCompose db (.token fullId) none none 0 { source := "mail" }
+      s.eq "one draft too many: 409" (← apiRequest ctx full .post ["drafts"]
+        "{\"source\":\"mail\"}").status .conflict
+      let some first := (← Db.listCompose db (.token fullId)).back? | s.check "kept for it" false
+      s.eq "changing one is not too many" (← apiRequest ctx full .put ["drafts", toString first.id]
+        "{\"source\":\"mail\",\"body\":\"x\"}").status .ok
+      s.eq "another token is not limited by it" (← apiRequest ctx writer2 .post ["drafts"]
+        "{\"source\":\"mail\"}").status .created
   finally
     IO.FS.removeDirAll dir
 

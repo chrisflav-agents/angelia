@@ -108,6 +108,8 @@ inductive ApiError where
   | tooLarge (msg : String)
   /-- Not done because of what is there already, such as too many drafts kept. -/
   | conflict (msg : String)
+  /-- There, but not to be had any more, such as a draft that cannot be read. -/
+  | gone (msg : String)
   | locked
 
 def ApiError.toResponse : ApiError → ApiResponse
@@ -119,6 +121,7 @@ def ApiError.toResponse : ApiError → ApiResponse
   | .badGateway m => { status := .badGateway, body := Json.mkObj [("error", m)] }
   | .tooLarge m => { status := .payloadTooLarge, body := Json.mkObj [("error", m)] }
   | .conflict m => { status := .conflict, body := Json.mkObj [("error", m)] }
+  | .gone m => { status := .gone, body := Json.mkObj [("error", m)] }
   | .locked => { status := .serviceUnavailable
                  body := Json.mkObj [("error", "angelia was restarted: sign in to unlock it"),
                    ("locked", true)] }
@@ -845,7 +848,8 @@ source that can send -- so that closing it, a reload or another device loses not
 * `GET /api/drafts`: the messages being written, last changed first; each a `ComposeDraft`
   (`source`, `to`, `cc`, `bcc`, `subject`, `body`, `inReplyTo`, `all`, `mailDraft`,
   `staleMailDrafts`) with its `id`, `createdAt`, `updatedAt`, `key` and `rev`.
-  `GET /api/drafts/<id>`: one of them. One that cannot be read is left out (and logged).
+  `GET /api/drafts/<id>`: one of them. One that cannot be read is left out (and logged), and
+  is `410` by its id.
 * `POST /api/drafts` keeps a new one (`201`); `PUT /api/drafts/<id>` replaces what one holds.
   Body: a `ComposeDraft`, every field optional but `source`, which must be one that can send;
   `inReplyTo` a notification of that source. Nothing need be finished: an address half typed is
@@ -924,16 +928,23 @@ def composeRow (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (id : 
 def composeDraft (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (id : Int) :
     ApiM Db.StoredCompose := do
   let some d ← composeRow ctx scope owner id
-    | fail (.server s!"draft {id} cannot be read; it can only be discarded")
+    | fail (.gone s!"draft {id} cannot be read; it can only be replaced or discarded")
   pure d
 
 /-- Delete a copy of a message being written in a drafts folder: what that did, or why it did not
-    (an `error`). One no longer listed is gone already. -/
+    (an `error`, to try again). Only what the source said settles it -- that the copy is deleted,
+    or was not there -- or a copy angelia has no record of any more, which was deleted in the
+    source before its record was (through `DELETE /api/sources/<name>/drafts/<id>`). One this
+    request cannot reach -- a source outside the scope, or a copy another token or the session
+    stored -- is not gone, and is an `error`. -/
 def removeCopy (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (c : MailCopy) :
     IO (Except Json Json) := do
   match ← (removeFromSource ctx scope owner c.source c.id).run with
   | .ok result => return .ok (deletionJson result)
-  | .error (.notFound _) => return .ok (Json.mkObj [("deleted", true), ("found", false)])
+  | .error (.notFound m) =>
+    if ← ctx.withDb (Db.draftExists · c.source c.id) then
+      return .error (Json.mkObj [("error", toJson s!"copy {c.id} in '{c.source}' not reachable: {m}")])
+    return .ok (Json.mkObj [("deleted", true), ("found", false)])
   | .error e => return .error e.toResponse.body
 
 def copyJson : Except Json Json → Json

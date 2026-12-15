@@ -1189,6 +1189,13 @@ def getDraft (db : Conn) (source : String) (id : Int) (owner : DraftOwner := .an
     IO (Option ApiDraft) := do
   return (← listDrafts db source owner).find? (·.id == id)
 
+/-- Whether angelia still has a draft stored through the API in `source`, whoever stored it and
+    whether or not it can be read: it forgets one only once deleting it in the source was done. -/
+def draftExists (db : Conn) (source : String) (id : Int) : IO Bool := do
+  let rows ← (← db query!"SELECT id FROM api_draft WHERE source = {source} AND id = {i64 id}"
+    as Int64).toArray
+  return !rows.isEmpty
+
 def deleteDraft (db : Conn) (source : String) (id : Int) : IO Bool := do
   let rows ← (← db query!"DELETE FROM api_draft WHERE source = {source} AND id = {i64 id}
     RETURNING id" as Int64).toArray

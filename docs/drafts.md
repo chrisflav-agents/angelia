@@ -66,7 +66,8 @@ ignored.
 
 A draft that cannot be read -- its sealed content moved to another row, or sealed with another
 key -- is left out of the list and logged by its id (never its content), so that one such row does
-not break the others. Its id still answers `PUT`, which replaces it, and `DELETE`.
+not break the others. `GET` of its id is `410`; its id still answers `PUT`, which replaces it, and
+`DELETE`.
 
 They are kept in the database (table `compose_draft`), sealed like notifications, bound to their
 row and source. The same permission as the drafts below applies: `drafts` in a token's scope,
@@ -87,7 +88,10 @@ a save made while the copy was stored is kept, and a draft discarded or moved to
 meanwhile gets no copy (the one just stored is deleted again, `404`). A copy that cannot be
 deleted -- the one before, or the one in the old source's folder when the source of a draft
 changes -- is remembered in `staleMailDrafts`, and deleting it is tried again with the next copy;
-the dialog says so. Sending or discarding the draft deletes its copies too; if that fails (the
+the dialog says so. A copy is forgotten only once the server said it is deleted or not there (or
+it was deleted through `DELETE /api/sources/<name>/drafts/<id>` meanwhile); one the request cannot
+reach -- its source no longer in the token's scope, or a copy stored by the session on a token's
+draft, which only the session may delete -- stays in `staleMailDrafts`, to be tried again. Sending or discarding the draft deletes its copies too; if that fails (the
 server is unreachable), the message is still sent, the answer says why under `mailDraft` (and
 `olderMailDrafts`), and the copy stays listed under `GET /api/sources/<name>/drafts`, to delete
 there. Drafts written in another mail program are not read from the folder: the drafts
