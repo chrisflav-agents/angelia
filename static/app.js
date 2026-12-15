@@ -57,14 +57,14 @@ const $ = (id) => document.getElementById(id);
 const responses = new Map();
 const RESPONSES_KEPT = 100;
 
-async function api(method, path, body) {
+async function api(method, path, body, { keepalive } = {}) {
   const kept = method === "GET" ? responses.get(path) : undefined;
   const headers = body ? { "Content-Type": "application/json" } : {};
   if (kept) headers["If-None-Match"] = kept.etag;
   const res = await fetch("/api/" + path, {
     method, headers,
     body: body ? JSON.stringify(body) : undefined,
-    credentials: "same-origin",
+    credentials: "same-origin", keepalive,
   });
   if (res.status === 304 && kept) {
     responses.delete(path);
@@ -572,26 +572,34 @@ async function composeDialog({ reply, all, resume } = {}) {
   // What the server holds: nothing is saved until something is written.
   let id = saved ? saved.id : null;
   let stored = JSON.stringify(snapshot());
-  let sending = false, finished = false, timer;
+  // Saves asked for and not done: while the first is under way, leaving the page lets it finish
+  // rather than create the draft a second time.
+  let sending = false, finished = false, pending = 0, timer;
   let saving = Promise.resolve();
   const remember = () => { if (!reply && id !== null) prefs.set(LAST_DRAFT, String(id)); };
   const forget = () => { if (prefs.get(LAST_DRAFT, "") === String(id)) prefs.set(LAST_DRAFT, ""); };
   /** Save what changed since the last save, one save at a time; `force` keeps it even unchanged. */
   const save = (force) => {
     clearTimeout(timer);
+    pending++;
     saving = saving.then(async () => {
       const now = snapshot();
       const text = JSON.stringify(now);
-      if (finished || sending || (text === stored && !(force && id === null))) return;
+      if (finished || sending || (text === stored && !(force && id === null))) { pending--; return; }
       status.textContent = "Saving…";
+      // Small enough for the browser to finish it after the page is gone (64 KiB at most).
+      const keepalive = text.length < 60000;
       try {
-        const d = id === null ? await api("POST", "drafts", now) : await api("PUT", `drafts/${id}`, now);
+        const d = id === null ? await api("POST", "drafts", now, { keepalive })
+          : await api("PUT", `drafts/${id}`, now, { keepalive });
         id = d.id;
         stored = text;
         remember();
         status.textContent = "Draft saved " + clock(new Date());
       } catch (err) {
         status.textContent = "Draft not saved: " + err.message;
+      } finally {
+        pending--;
       }
     });
     return saving;
@@ -599,10 +607,12 @@ async function composeDialog({ reply, all, resume } = {}) {
   /** Leaving the page: a request that outlives it, with what was not saved yet. */
   const leave = () => {
     const text = JSON.stringify(snapshot());
-    if (finished || sending || text === stored) return;
+    if (finished || sending || text === stored || (id === null && pending > 0)) return;
     fetch("/api/drafts" + (id === null ? "" : "/" + id), { method: id === null ? "POST" : "PUT",
       keepalive: true, credentials: "same-origin", headers: { "Content-Type": "application/json" },
       body: text }).catch(() => { /* the page is gone */ });
+    // Sent: a save the page's going hidden asks for next has nothing more to send.
+    stored = text;
   };
   const hidden = () => { if (document.visibilityState === "hidden") save(); };
 
