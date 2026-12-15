@@ -686,7 +686,7 @@ async function composeDialog({ reply, all, resume } = {}) {
   dlg.addEventListener("close", () => {
     document.removeEventListener("visibilitychange", hidden);
     window.removeEventListener("pagehide", leave);
-    save().then(loadMeta);
+    save().then(refresh);
   });
   // A reply is written above the quote.
   if (reply && !saved) { body.focus(); body.setSelectionRange(0, 0); }
