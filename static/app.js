@@ -514,17 +514,6 @@ const LAST_DRAFT = "draft";
     such requests together. */
 const KEEPALIVE_BYTES = 60000;
 
-/** A draft too large to send as the page is left is kept in the tab (`sessionStorage`, gone with
-    it) until the dialog is opened again and saves it: `{ key, id, at, draft }`. */
-const UNSAVED = "angelia.unsaved";
-const unsaved = {
-  get: () => { try { return JSON.parse(sessionStorage.getItem(UNSAVED)); } catch (_) { return null; } },
-  set: (v) => { try { sessionStorage.setItem(UNSAVED, JSON.stringify(v)); } catch (_) { /* full */ } },
-  clear: (key) => {
-    try { if (unsaved.get()?.key === key) sessionStorage.removeItem(UNSAVED); } catch (_) { /* none */ }
-  },
-};
-
 /** A random key for a draft, so that saving it again -- after the page came back from the
     browser's cache, say -- never makes a second one. */
 const draftKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
@@ -552,12 +541,7 @@ async function composeDialog({ reply, all, resume } = {}) {
       looked = true;
     } catch (_) { /* written afresh */ }
   }
-  // Left in this tab too large to send as the page went: newer than what the server has.
-  let left = unsaved.get();
-  if (left && !(saved ? left.id === saved.id || left.key === saved.key
-    : reply ? left.draft.inReplyTo === reply.id && left.id == null : left.key === lastKey)) left = null;
-  if (left && saved && left.at <= saved.updatedAt * 1000) { unsaved.clear(left.key); left = null; }
-  if (looked && !saved && !left) prefs.set(LAST_DRAFT, "");
+  if (looked && !saved) prefs.set(LAST_DRAFT, "");
   if (saved?.inReplyTo != null) {
     reply = reply || { id: saved.inReplyTo, source: saved.source };
     all = saved.all;
@@ -567,11 +551,11 @@ async function composeDialog({ reply, all, resume } = {}) {
     try { draft = await api("GET", `notifications/${reply.id}/reply` + (all ? "?all=1" : "")); }
     catch (err) { alert(err.message); return; }
   }
-  const shown = left ? left.draft : saved || draft;
+  const shown = saved || draft;
   const from = h("select", {}, (reply ? [{ name: reply.source }] : sendingSources())
     .map((s) => h("option", { value: s.name }, s.name)));
   if (reply) from.disabled = true;
-  else if (left || saved) from.value = shown.source;
+  else if (saved) from.value = shown.source;
   const list = (xs) => xs.join(", ");
   const to = h("input", { value: list(shown.to), placeholder: "name@example.org, …" });
   const cc = h("input", { value: list(shown.cc) });
@@ -599,13 +583,17 @@ async function composeDialog({ reply, all, resume } = {}) {
   const fields = (input) => input.value.trim() ? [input.value.trim()] : [];
   const snapshot = () => ({ source: from.value, to: fields(to), cc: fields(cc), bcc: fields(bcc),
     subject: subject.value, body: body.value, inReplyTo: reply ? reply.id : null, all: !!all });
-  // What the server holds: nothing is saved until something is written. Every save carries the
-  // dialog's key, so that the server keeps one draft however often it is created, and a count,
-  // so that an older save arriving after a newer one is not kept.
-  let id = saved ? saved.id : left ? left.id ?? null : null;
-  const key = left ? left.key : draftKey();
+  // What the server holds: nothing is saved until something is written -- a draft is never made
+  // of what the dialog opened with (`initial`: nothing, or the reply's quote). Every save carries
+  // the dialog's key, so that the server keeps one draft however often it is created, and a
+  // count, so that an older save arriving after a newer one is not kept.
+  let id = saved ? saved.id : null;
+  const key = draftKey();
   let rev = 0;
-  let stored = left ? null : JSON.stringify(snapshot());
+  const initial = JSON.stringify(snapshot());
+  let stored = initial;
+  // Whether `leave` sent a save, which the page, if the browser brings it back, makes again.
+  let sentOnLeave = false;
   let sending = false, finished = false, timer;
   let saving = Promise.resolve();
   const remember = () => { if (!reply) prefs.set(LAST_DRAFT, key); };
@@ -617,6 +605,14 @@ async function composeDialog({ reply, all, resume } = {}) {
       const now = snapshot();
       const text = JSON.stringify(now);
       if (finished || sending || (text === stored && !(force && id === null))) return;
+      if (id === null && text === initial && !force) {
+        // Nothing written: no draft to make. One a save before made, its id not learnt (as the
+        // page was left), is found by its key, to be changed back.
+        if (rev === 0) return;
+        try { id = (await api("GET", "drafts")).find((d) => d.key === key)?.id ?? null; }
+        catch (_) { /* tried again with the next save */ }
+        if (id === null) return;
+      }
       status.textContent = "Saving…";
       const payload = { ...now, key, rev: ++rev };
       try {
@@ -625,7 +621,6 @@ async function composeDialog({ reply, all, resume } = {}) {
         id = d.id;
         stored = text;
         remember();
-        unsaved.clear(key);
         status.textContent = "Draft saved " + clock(new Date());
       } catch (err) {
         status.textContent = "Draft not saved: " + err.message;
@@ -634,27 +629,38 @@ async function composeDialog({ reply, all, resume } = {}) {
     return saving;
   };
   /** Leaving the page: what was not saved yet, in a request that outlives the page if it is small
-      enough to (`KEEPALIVE_BYTES`); one larger is also kept in the tab, for when the dialog is
-      opened again. Not waiting for a save under way: the key and the count sort them out. */
+      enough to (`KEEPALIVE_BYTES`). One larger is sent as an ordinary request, which the browser
+      may cancel with the page: then what was written since the last save -- at most a second of
+      typing -- is lost. No text is kept in the browser. Not waiting for a save under way: the
+      key and the count sort them out. */
   const leave = () => {
     const now = snapshot();
     const text = JSON.stringify(now);
     if (finished || sending || text === stored) return;
+    // Nothing written, or written and taken back: no draft to make, and none made before to find.
+    if (id === null && text === initial) return;
     clearTimeout(timer);
     const payload = JSON.stringify({ ...now, key, rev: ++rev });
     const keepalive = new Blob([payload]).size <= KEEPALIVE_BYTES;
-    if (!keepalive) unsaved.set({ key, id, at: Date.now(), draft: now });
     // "New message" goes back to it, even if its id is never learnt here.
     remember();
     fetch("/api/drafts" + (id === null ? "" : "/" + id), { method: id === null ? "POST" : "PUT",
       keepalive, credentials: "same-origin", headers: { "Content-Type": "application/json" },
       body: payload }).catch(() => { /* the page is gone */ });
-    // Sent: a save the page's going hidden asks for next has nothing more to send.
-    stored = text;
+    sentOnLeave = true;
+    // Sent to outlive the page: a save the page's going hidden asks for next has nothing more to
+    // send. One that may not has it sent again, the same way as a save while the dialog is open.
+    if (keepalive) stored = text;
   };
-  // Back from the browser's cache: whether that last request arrived is not known, so it is made
-  // again -- with the same key, so the server keeps one draft, and its id is learnt.
-  const back = (e) => { if (e.persisted && !finished && !sending) { stored = null; save(); } };
+  // Back from the browser's cache: whether a request sent as the page was left arrived is not
+  // known, so it is made again -- with the same key, so the server keeps one draft, and its id is
+  // learnt. Nothing was sent, nothing is made again.
+  const back = (e) => {
+    if (!e.persisted || !sentOnLeave || finished || sending) return;
+    sentOnLeave = false;
+    stored = null;
+    save();
+  };
   /** The id of the draft on the server, if there is one: one created as the page was left, its id
       not learnt, is found by its key. */
   const settle = () => {
@@ -684,7 +690,6 @@ async function composeDialog({ reply, all, resume } = {}) {
         else await api("POST", `sources/${encodeURIComponent(from.value)}/messages`, message);
         finished = true;
         forget();
-        unsaved.clear(key);
         close();
         refresh();
       } catch (err) {
@@ -706,7 +711,6 @@ async function composeDialog({ reply, all, resume } = {}) {
         catch (err) { finished = false; error.textContent = err.message; return; }
       }
       forget();
-      unsaved.clear(key);
       close();
     };
     mailButton.addEventListener("click", async () => {
@@ -744,15 +748,13 @@ async function composeDialog({ reply, all, resume } = {}) {
         h("button", { onclick: close, title: "Close; the draft is kept" }, "Close"), sendButton),
     ];
   }, "compose-dialog");
-  if (left) status.textContent = "Not saved when the page was left; saving…";
-  else if (saved) status.textContent = "Draft from " + when(saved.updatedAt);
+  if (saved) status.textContent = "Draft from " + when(saved.updatedAt);
   // Saved a second after typing stops, and whenever the page is hidden or left.
   dlg.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(save, 1000); });
   from.addEventListener("change", () => save());
   document.addEventListener("visibilitychange", hidden);
   window.addEventListener("pagehide", leave);
   window.addEventListener("pageshow", back);
-  if (left) save();
   // Escape, Close or sending: whatever is written is kept, unless sent or discarded.
   dlg.addEventListener("close", () => {
     document.removeEventListener("visibilitychange", hidden);

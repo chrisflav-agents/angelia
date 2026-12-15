@@ -13,15 +13,20 @@ new message left unsent, remembered by its key in the browser), goes back to it;
 sidebar lists them all, to resume or discard; a message with a reply being written shows
 "Continue draft". **Discard** deletes it, and sending deletes it once the message is sent.
 
+Nothing is saved until something is written: a dialog closed or left as it opened -- empty, or
+a reply holding only the quote -- makes no draft.
+
 Saves while the dialog is open are ordinary requests. Leaving the page sends what was not saved
 yet with `keepalive`, so that the browser finishes the request after the page is gone -- but
-browsers take at most 64 KiB in such requests, so a larger draft is sent without it, and also kept
-in the tab (`sessionStorage`, gone when the tab is closed) until the dialog is opened again and
-saves it. Each dialog gives its draft a random `key`, and counts its saves (`rev`): a draft
-created as the page is left, whose id the page never learns, is found by its key -- by "New
-message", and by the page itself when the browser brings it back from its cache, which saves again
-under the same key rather than making a second draft -- and a save that arrives after a later one
-does not undo it.
+browsers take at most 64 KiB in such requests, so a larger draft is sent without it, and the
+browser may cancel that request with the page. What was written since the last save is then lost:
+at most the last second of typing, as everything before it was saved a second after typing
+stopped. No text of a draft is kept in the browser -- the browser remembers only the key of the
+last new message (below), never what it says. Each dialog gives its draft a random `key`, and
+counts its saves (`rev`): a draft created as the page is left, whose id the page never learns, is
+found by its key -- by "New message", and by the page itself when the browser brings it back from
+its cache, which, if it sent something as it was left, saves again under the same key rather than
+making a second draft -- and a save that arrives after a later one does not undo it.
 
 | Method   | Path                    | What it does                                         |
 |----------|-------------------------|------------------------------------------------------|
