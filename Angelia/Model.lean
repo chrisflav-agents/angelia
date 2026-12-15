@@ -113,12 +113,20 @@ inductive DraftDeletion where
   | marked
 deriving Inhabited, Repr, BEq
 
+/-- A copy of a message being written in a source's drafts folder: an `/api/sources/<source>/drafts`
+    id. -/
+structure MailCopy where
+  source : String
+  id : Int
+deriving Inhabited, Repr, BEq, ToJson, FromJson
+
 /-- A message being written, kept in angelia while it is (`/api/drafts`): what the web
     interface saves as it is typed, so that closing it, reloading or another device loses
     nothing. Unlike a `Draft` to send, nothing in it need be finished: a half-typed address is
     kept as typed. `inReplyTo` is the notification it answers (`all`: to everyone), `mailDraft`
     the copy last stored in the source's drafts folder (an `/api/sources/<name>/drafts` id), if
-    one was. -/
+    one was, and `staleMailDrafts` the copies before it that could not be deleted yet: deleting
+    them is tried again. -/
 structure ComposeDraft where
   source : String
   to : Array String := #[]
@@ -129,6 +137,7 @@ structure ComposeDraft where
   inReplyTo : Option Int := none
   all : Bool := false
   mailDraft : Option Int := none
+  staleMailDrafts : Array MailCopy := #[]
 deriving Inhabited, Repr, BEq, ToJson
 
 /-- Every field is optional but `source`; `in_reply_to` is taken for `inReplyTo` too, as by
@@ -143,7 +152,8 @@ instance : FromJson ComposeDraft where
     return { source := ← j.getObjValAs? String "source"
              to := ← opt "to" #[], cc := ← opt "cc" #[], bcc := ← opt "bcc" #[]
              subject := ← opt "subject" "", body := ← opt "body" "", inReplyTo
-             all := ← opt "all" false, mailDraft := ← opt "mailDraft" none }
+             all := ← opt "all" false, mailDraft := ← opt "mailDraft" none
+             staleMailDrafts := ← opt "staleMailDrafts" #[] }
 
 /-- The most text a draft being written may hold, all its fields together: far more than anyone
     types, and little enough that saving it on every pause stays cheap. -/

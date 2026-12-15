@@ -203,15 +203,20 @@ def schemaSql : String := "
 
   -- Messages being written (`/api/drafts`), saved as they are typed. Sealed: all of what was
   -- written (a `ComposeDraft`). `source` (which may change while writing a new message) and
-  -- `token_id` (as in `api_draft`) are plain, for who may see one.
+  -- `token_id` (as in `api_draft`) are plain, for who may see one; so are `client_key`, a random
+  -- key the web interface gives a draft so that saving it twice cannot make two, and `client_rev`,
+  -- its count of saves under that key, so that an older save arriving late is not kept.
   CREATE TABLE IF NOT EXISTS compose_draft (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     source TEXT NOT NULL,
     token_id INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
+    client_key TEXT,
+    client_rev INTEGER NOT NULL DEFAULT 0,
     content BLOB NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS compose_draft_key ON compose_draft (client_key);
 
   -- Small facts about the database itself, such as which normalisers derived its notifications.
   CREATE TABLE IF NOT EXISTS meta (
@@ -262,6 +267,14 @@ def migrate (db : Conn) : IO Unit := do
   else if tables[0]! != 0 && version[0]! != schemaVersion then
     throw (IO.userError "the database was created by an earlier, unencrypted version of angelia; \
       move it away and let the sources fetch again")
+  -- `compose_draft` as first made, before `client_key` and `client_rev`.
+  let composeKey ← (← db query!"SELECT count(*) FROM pragma_table_info('compose_draft')
+    WHERE name = 'client_key'" as Int64).toArray
+  let composeTable ← (← db query!"SELECT count(*) FROM sqlite_master WHERE name = 'compose_draft'"
+    as Int64).toArray
+  if composeTable[0]! != 0 && composeKey[0]! == 0 then
+    db.exec "ALTER TABLE compose_draft ADD COLUMN client_key TEXT"
+    db.exec "ALTER TABLE compose_draft ADD COLUMN client_rev INTEGER NOT NULL DEFAULT 0"
   db.exec schemaSql
   db.exec s!"PRAGMA user_version = {schemaVersion}"
 
@@ -1193,71 +1206,190 @@ structure StoredCompose where
   tokenId : Option Int
   createdAt : Int
   updatedAt : Int
+  /-- The key the web interface gave it, and its count of saves under that key (`saveCompose`). -/
+  key : Option String := none
+  rev : Nat := 0
   draft : ComposeDraft
 
 instance : ToJson StoredCompose where
   toJson d := (toJson d.draft).mergeObj (Json.mkObj [("id", d.id), ("createdAt", d.createdAt),
-    ("updatedAt", d.updatedAt)])
+    ("updatedAt", d.updatedAt), ("key", toJson d.key), ("rev", d.rev)])
 
 def DraftOwner.allowsToken : DraftOwner → Option Int → Bool
   | .anyone, _ => true
   | .token t, tokenId => tokenId == some t
 
-/-- Keep a new message being written, saved by the token `tokenId` (`none`: a session). -/
-def addCompose (db : Conn) (tokenId : Option Int) (d : ComposeDraft) : IO StoredCompose := do
-  let now ← nowSeconds
-  let k ← Vault.keys
-  withTransaction db do
-    let rows ← (← db query!"INSERT INTO compose_draft (source, token_id, created_at, updated_at, content)
-      VALUES ({d.source}, {tokenId.map i64}, {i64 now}, {i64 now}, {ByteArray.empty}) RETURNING id"
-      as Int64).toArray
-    let id := rows[0]!.toInt
-    let sealed ← Vault.seal k (composeAad d.source id) (toJson d).compress
-    db exec!"UPDATE compose_draft SET content = {sealed} WHERE id = {i64 id}"
-    return { id, tokenId, createdAt := now, updatedAt := now, draft := d }
+/-- The token a new draft of `owner` is kept for; `none` for a session. -/
+def DraftOwner.tokenId : DraftOwner → Option Int
+  | .anyone => none
+  | .token t => some t
 
-/-- The messages being written that `owner` may see, last changed first. -/
+/-- The most messages being written kept for one token, or for the session: far more than anyone
+    leaves unsent, and a bound on what a token can fill the database with. -/
+def maxComposePerOwner : Nat := 200
+
+private abbrev ComposeRow :=
+  Int64 × String × Option Int64 × Int64 × Int64 × Option String × Int64 × ByteArray
+
+private def ComposeRow.id (r : ComposeRow) : Int := r.1.toInt
+private def ComposeRow.source (r : ComposeRow) : String := r.2.1
+private def ComposeRow.tokenId (r : ComposeRow) : Option Int := r.2.2.1.map (·.toInt)
+
+/-- A row as stored, opened; `none`, logged by its id alone, if it does not open (it was moved,
+    or the key is not the one it was sealed with) or does not read as a draft. Such a row is left
+    out rather than failing every other: it can still be deleted. -/
+private def openCompose (k : Vault.Keys) (r : ComposeRow) : IO (Option StoredCompose) := do
+  let (id, source, tokenId, createdAt, updatedAt, key, rev, sealed) := r
+  let text ← try Vault.open k (composeAad source id.toInt) sealed
+    catch _ =>
+      log "db" s!"draft being written {id} does not open; left out"
+      return none
+  let some draft := (Json.parse text >>= fromJson?).toOption
+    | log "db" s!"draft being written {id} does not read as one; left out"
+      return none
+  return some { id := id.toInt, tokenId := tokenId.map (·.toInt), createdAt := createdAt.toInt
+                updatedAt := updatedAt.toInt, key, rev := rev.toInt.toNat, draft }
+
+private def composeRow (db : Conn) (id : Int) : IO (Option ComposeRow) := do
+  let rows ← (← db query!"SELECT id, source, token_id, created_at, updated_at, client_key,
+    client_rev, content FROM compose_draft WHERE id = {i64 id}" as ComposeRow).toArray
+  return rows[0]?
+
+/-- The messages being written that `owner` may see, last changed first; one that cannot be read
+    is left out (and logged). -/
 def listCompose (db : Conn) (owner : DraftOwner := .anyone) : IO (Array StoredCompose) := do
-  let rows ← (← db query!"SELECT id, source, token_id, created_at, updated_at, content
-    FROM compose_draft ORDER BY updated_at DESC, id DESC"
-    as (Int64 × String × Option Int64 × Int64 × Int64 × ByteArray)).toArray
+  let rows ← (← db query!"SELECT id, source, token_id, created_at, updated_at, client_key,
+    client_rev, content FROM compose_draft ORDER BY updated_at DESC, id DESC" as ComposeRow).toArray
   let k ← Vault.keys
-  let rows := rows.filter fun (_, _, tokenId, _) => owner.allowsToken (tokenId.map (·.toInt))
-  rows.filterMapM fun (id, source, tokenId, createdAt, updatedAt, sealed) => do
-    let text ← Vault.open k (composeAad source id.toInt) sealed
-    let some draft := (Json.parse text >>= fromJson?).toOption | return none
-    return some { id := id.toInt, tokenId := tokenId.map (·.toInt), createdAt := createdAt.toInt
-                  updatedAt := updatedAt.toInt, draft }
+  (rows.filter fun r => owner.allowsToken r.tokenId).filterMapM (openCompose k)
+
+/-- A message being written that `owner` may see, by id: its source, which is stored plain, and
+    the draft, `none` if it cannot be read. -/
+def getComposeRow (db : Conn) (id : Int) (owner : DraftOwner := .anyone) :
+    IO (Option (String × Option StoredCompose)) := do
+  let some r ← composeRow db id | return none
+  if !owner.allowsToken r.tokenId then return none
+  return some (r.source, ← openCompose (← Vault.keys) r)
 
 def getCompose (db : Conn) (id : Int) (owner : DraftOwner := .anyone) :
     IO (Option StoredCompose) := do
-  return (← listCompose db owner).find? (·.id == id)
+  return (← getComposeRow db id owner).bind (·.2)
 
-/-- Replace what a message being written holds; `none` if it is not there for `owner`. -/
-def updateCompose (db : Conn) (id : Int) (owner : DraftOwner) (d : ComposeDraft) :
-    IO (Option StoredCompose) := do
+private def writeCompose (db : Conn) (k : Vault.Keys) (id : Int) (d : ComposeDraft) : IO Unit := do
+  let sealed ← Vault.seal k (composeAad d.source id) (toJson d).compress
+  db exec!"UPDATE compose_draft SET source = {d.source}, content = {sealed} WHERE id = {i64 id}"
+
+/-- What `saveCompose` did. -/
+inductive ComposeSave where
+  /-- Kept: `created` if it is a new one. -/
+  | saved (stored : StoredCompose) (created : Bool)
+  /-- Not kept: a later save under the same key is there already, `stored`. -/
+  | stale (stored : StoredCompose)
+  /-- There is no such draft for the owner. -/
+  | missing
+  /-- A new one, and the owner has `maxComposePerOwner` already. -/
+  | full
+
+/-- Keep what a message being written holds, for `owner`: in the draft `id`, or with none, in
+    the one saved with `key` before, or else in a new one. All in one transaction, read and
+    written together, so a save never undoes what another did meanwhile:
+
+    * which copies in the drafts folder it has (`mailDraft`, `staleMailDrafts`) is taken from the
+      row as it is now, never from `d`; if the source changed, its copy goes to `staleMailDrafts`,
+      to be deleted;
+    * with the same `key` as the row, a save whose `rev` is lower than the row's is older than
+      what is kept, and changes nothing. -/
+def saveCompose (db : Conn) (owner : DraftOwner) (id : Option Int) (key : Option String)
+    (rev : Nat) (d : ComposeDraft) (limit : Nat := maxComposePerOwner) : IO ComposeSave := do
   let now ← nowSeconds
   let k ← Vault.keys
   withTransaction db do
-    let rows ← (← db query!"SELECT token_id, created_at FROM compose_draft WHERE id = {i64 id}"
-      as (Option Int64 × Int64)).toArray
-    let some (tokenId, createdAt) := rows[0]? | return none
-    let tokenId := tokenId.map (·.toInt)
-    if !owner.allowsToken tokenId then return none
-    let sealed ← Vault.seal k (composeAad d.source id) (toJson d).compress
-    db exec!"UPDATE compose_draft SET source = {d.source}, updated_at = {i64 now},
-      content = {sealed} WHERE id = {i64 id}"
-    return some { id, tokenId, createdAt := createdAt.toInt, updatedAt := now, draft := d }
+    let row ← match id, key with
+      | some id, _ => composeRow db id
+      | none, some key => do
+        let rows ← (← db query!"SELECT id, source, token_id, created_at, updated_at, client_key,
+          client_rev, content FROM compose_draft WHERE client_key = {key} ORDER BY id"
+          as ComposeRow).toArray
+        pure (rows.find? fun r => owner.allowsToken r.tokenId)
+      | none, none => pure none
+    match row.filter fun r => owner.allowsToken r.tokenId with
+    | none =>
+      if id.isSome then return .missing
+      let tokenId := owner.tokenId
+      let count ← (← db query!"SELECT count(*) FROM compose_draft WHERE token_id IS {tokenId.map i64}"
+        as Int64).toArray
+      if (count[0]?.getD 0).toInt ≥ (limit : Int) then return .full
+      let rows ← (← db query!"INSERT INTO compose_draft (source, token_id, created_at, updated_at,
+        client_key, client_rev, content) VALUES ({d.source}, {tokenId.map i64}, {i64 now},
+        {i64 now}, {key}, {i64 rev}, {ByteArray.empty}) RETURNING id" as Int64).toArray
+      let id := rows[0]!.toInt
+      writeCompose db k id d
+      return .saved { id, tokenId, createdAt := now, updatedAt := now, key, rev, draft := d } true
+    | some r =>
+      let before ← openCompose k r
+      let (_, _, _, createdAt, _, storedKey, storedRev, _) := r
+      if let some b := before then
+        if key.isSome && key == storedKey && rev < storedRev.toInt.toNat then return .stale b
+      let d := match before with
+        | some b =>
+          let old := b.draft
+          if old.source == d.source then
+            { d with mailDraft := old.mailDraft, staleMailDrafts := old.staleMailDrafts }
+          else
+            -- A copy in another source's folder is not this message's any more.
+            { d with mailDraft := none, staleMailDrafts := old.staleMailDrafts ++
+                (old.mailDraft.map ({ source := old.source, id := · } : Int → MailCopy)).toArray }
+        -- What could not be read is replaced.
+        | none => d
+      let (key, rev) := if key.isSome then (key, rev) else (storedKey, storedRev.toInt.toNat)
+      db exec!"UPDATE compose_draft SET updated_at = {i64 now}, client_key = {key},
+        client_rev = {i64 rev} WHERE id = {i64 r.id}"
+      writeCompose db k r.id d
+      return .saved { id := r.id, tokenId := r.tokenId, createdAt := createdAt.toInt
+                      updatedAt := now, key, rev, draft := d } false
 
-/-- Forget a message being written; `false` if it is not there for `owner`. -/
-def deleteCompose (db : Conn) (id : Int) (owner : DraftOwner := .anyone) : IO Bool :=
+/-- Change only which copies in the drafts folder a message being written has, as it is now:
+    `none` if it is not there for `owner` (any more), cannot be read, or `f` says so. -/
+private def updateCopies (db : Conn) (id : Int) (owner : DraftOwner)
+    (f : ComposeDraft → Option (ComposeDraft × β)) : IO (Option (StoredCompose × β)) := do
+  let k ← Vault.keys
   withTransaction db do
-    let rows ← (← db query!"SELECT token_id FROM compose_draft WHERE id = {i64 id}"
-      as Option Int64).toArray
-    let some tokenId := rows[0]? | return false
-    if !owner.allowsToken (tokenId.map (·.toInt)) then return false
+    let some r ← composeRow db id | return none
+    if !owner.allowsToken r.tokenId then return none
+    let some stored ← openCompose k r | return none
+    let some (d, b) := f stored.draft | return none
+    writeCompose db k id d
+    return some ({ stored with draft := d }, b)
+
+/-- `copy` is the draft's copy in the drafts folder now, if the draft is still there, through the
+    source the copy is in; the one before it (returned) goes to `staleMailDrafts`, to be deleted.
+    The rest of the draft is left as it is now: it may have been saved again while the copy was
+    made. -/
+def setComposeMail (db : Conn) (id : Int) (owner : DraftOwner) (copy : MailCopy) :
+    IO (Option (StoredCompose × Option MailCopy)) :=
+  updateCopies db id owner fun d =>
+    if d.source != copy.source then none else
+    let previous := d.mailDraft.map ({ source := d.source, id := · } : Int → MailCopy)
+    some ({ d with mailDraft := some copy.id, staleMailDrafts := d.staleMailDrafts ++ previous.toArray },
+      previous)
+
+/-- Forget the `removed` copies from those to delete. -/
+def dropStaleCopies (db : Conn) (id : Int) (owner : DraftOwner) (removed : Array MailCopy) :
+    IO Unit :=
+  discard <| updateCopies db id owner fun d =>
+    some ({ d with staleMailDrafts := d.staleMailDrafts.filter (!removed.contains ·) }, ())
+
+/-- Forget a message being written, even one that cannot be read: `none` if it is not there for
+    `owner`, else what it held, if it could be read. -/
+def deleteCompose (db : Conn) (id : Int) (owner : DraftOwner := .anyone) :
+    IO (Option (Option ComposeDraft)) := do
+  let k ← Vault.keys
+  withTransaction db do
+    let some r ← composeRow db id | return none
+    if !owner.allowsToken r.tokenId then return none
+    let d ← openCompose k r
     db exec!"DELETE FROM compose_draft WHERE id = {i64 id}"
-    return true
+    return some (d.map (·.draft))
 
 /-! ## Meta -/
 
