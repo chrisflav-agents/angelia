@@ -952,7 +952,7 @@ def afterSending (ctx : AppContext) (scope : Scope) (owner : Db.DraftOwner) (dra
   let some id := draft | return resp
   -- A token without `drafts` has none.
   if !scope.drafts then return resp
-  match ← (discardCompose ctx scope owner id).run with
+  match ← liftIO (discardCompose ctx scope owner id).run with
   | .ok (some copy) => return { resp with body := resp.body.setObjVal! "mailDraft" copy }
   | _ => return resp
 

@@ -1088,8 +1088,8 @@ def composeDraftApiTests (s : Suite) : IO Unit := do
     let dir ← IO.FS.createTempDir
     let out := dir / "smtp"
     IO.FS.createDirAll out
-    let smtp ← IO.Process.spawn { cmd := "python3"
-      args := #["test/fake_smtp.py", out.toString, toString smtpPort]
+    let smtp ← IO.Process.spawn {
+      cmd := "python3", args := #["test/fake_smtp.py", out.toString, toString smtpPort],
       stdin := .null, stdout := .null, stderr := .null }
     try
       IO.sleep 500
@@ -1142,8 +1142,9 @@ def composeDraftApiTests (s : Suite) : IO Unit := do
       s.eq "nor fetched by it" (← apiRequest ctx writer2 .get ["drafts", toString id]).status .notFound
       s.eq "nor changed by it" (← apiRequest ctx writer2 .put ["drafts", toString id] body).status
         .notFound
-      s.eq "no credentials: 401" ((← Server.runApi ctx { method := .get, segments := ["drafts"]
-        query := fun _ => none, body := "", header := fun _ => none }).status) .unauthorized
+      let anonymous : Server.Req :=
+        { method := .get, segments := ["drafts"], query := fun _ => none, body := "", header := fun _ => none }
+      s.eq "no credentials: 401" (← Server.runApi ctx anonymous).status .unauthorized
       let u ← apiRequest ctx writer .put ["drafts", toString id] (Json.mkObj [("source", "mail"),
         ("inReplyTo", nid), ("to", toJson #["ann@example.org"]), ("subject", "Re: Treffen"),
         ("body", "Gerne.")]).compress
