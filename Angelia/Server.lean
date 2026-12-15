@@ -843,22 +843,28 @@ What the web interface saves while a message is written -- a new one or a reply,
 source that can send -- so that closing it, a reload or another device loses nothing:
 
 * `GET /api/drafts`: the messages being written, last changed first; each a `ComposeDraft`
-  (`source`, `to`, `cc`, `bcc`, `subject`, `body`, `inReplyTo`, `all`, `mailDraft`) with its
-  `id`, `createdAt` and `updatedAt`. `GET /api/drafts/<id>`: one of them.
+  (`source`, `to`, `cc`, `bcc`, `subject`, `body`, `inReplyTo`, `all`, `mailDraft`,
+  `staleMailDrafts`) with its `id`, `createdAt`, `updatedAt`, `key` and `rev`.
+  `GET /api/drafts/<id>`: one of them. One that cannot be read is left out (and logged).
 * `POST /api/drafts` keeps a new one (`201`); `PUT /api/drafts/<id>` replaces what one holds.
   Body: a `ComposeDraft`, every field optional but `source`, which must be one that can send;
   `inReplyTo` a notification of that source. Nothing need be finished: an address half typed is
-  kept as typed. At most `ComposeDraft.maxBytes` of text (`413`).
-* `DELETE /api/drafts/<id>` discards one.
+  kept as typed. At most `ComposeDraft.maxBytes` of text (`413`), and `Db.maxComposePerOwner`
+  drafts for a token or the session (`409`). With `key` and `rev`, as the web interface saves:
+  a `POST` with a key kept before changes that draft, and an older save under the same key
+  changes nothing (`Db.saveCompose`).
+* `DELETE /api/drafts/<id>` discards one, even one that cannot be read.
 * `POST /api/drafts/<id>/mail` stores a copy in the source's drafts folder, as
   `POST /api/sources/<name>/drafts` does (with the text as written, the quote already in it),
   for a mail program to finish; the copy stored before is deleted, and `mailDraft` is the new
-  one. Only for sources that keep drafts (`canDraft`).
+  one. A copy that cannot be deleted is kept in `staleMailDrafts`, to try again. Only for sources
+  that keep drafts (`canDraft`).
 
 Sending with `"draft": <id>` in the body of `POST /api/notifications/<id>/reply` or
-`POST /api/sources/<name>/messages` discards that draft once the message is sent, and so does
-`DELETE /api/drafts/<id>`: both also delete its copy in the drafts folder, if it has one; that
-failing does not fail them (the answer says so, under `mailDraft`).
+`POST /api/sources/<name>/messages` discards that draft once the message is sent -- if it is that
+message's (`400` before sending otherwise) -- and so does `DELETE /api/drafts/<id>`: both also
+delete its copies in the drafts folder; that failing does not fail them (the answer says so,
+under `mailDraft`).
 
 They are kept here and not in the source: saving as one types would store a new message in the
 drafts folder every few seconds, and on a server without UIDPLUS leave each old one only
